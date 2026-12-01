@@ -240,13 +240,27 @@ def collect_works(client: OpenAlexClient, topic: dict[str, Any], output_dir: Pat
     collected: dict[str, dict[str, Any]] = {}
     works_path = output_dir / topic["slug"] / "works.jsonl"
 
-    for work in read_jsonl(works_path):
-        if work.get("id") and work_matches_topic(work, topic):
+    def sample_year(work: dict[str, Any]) -> int:
+        try:
+            year = int(work.get("publication_year") or 0)
+        except (TypeError, ValueError):
+            year = 0
+        return year
+
+    def eligible_sample(work: dict[str, Any]) -> bool:
+        return bool(work.get("id")) and sample_year(work) <= current_year and work_matches_topic(work, topic)
+
+    cached = read_jsonl(works_path)
+    for work in cached:
+        if eligible_sample(work):
             collected[work["id"]] = work
+    logging.info("Sample cache %s: raw=%s retained_ids=%s rejected_or_duplicate=%s future_year=%s",
+                 topic["slug"], len(cached), len(collected), len(cached) - len(collected),
+                 sum(sample_year(work) > current_year for work in cached))
     existing_count = len(collected)
     max_works = max(max_works, existing_count)
     topic_ids = [short_openalex_id(value) for value in topic.get("openalex_topic_ids", [])]
-    filter_value = f"publication_year:>{min_year}"
+    filter_value = f"publication_year:{min_year + 1}-{current_year}"
     if topic_ids:
         filter_value += f",topics.id:{'|'.join(topic_ids)}"
 
@@ -263,14 +277,15 @@ def collect_works(client: OpenAlexClient, topic: dict[str, Any], output_dir: Pat
             "sort": "cited_by_count:desc",
         }
         rows = fetch_works_for_params(client, params, MAX_RESULTS_PER_QUERY)
-        eligible = [work for work in rows if work.get("id") and work_matches_topic(work, topic)]
+        eligible = [work for work in rows if eligible_sample(work)]
         before = len(collected)
         for work in eligible:
             collected[work["id"]] = work
         logging.info(
-            "Sample %s sort=%s query=%s: fetched=%s eligible=%s new_ids=%s",
+            "Sample %s sort=%s query=%s: fetched=%s eligible=%s new_ids=%s future_year=%s",
             topic["slug"], params["sort"], params[search_field],
             len(rows), len(eligible), len(collected) - before,
+            sum(sample_year(work) > current_year for work in rows),
         )
 
     # Add one recency-focused page across all phrases so the sample supports
@@ -285,14 +300,15 @@ def collect_works(client: OpenAlexClient, topic: dict[str, Any], output_dir: Pat
             "sort": "publication_date:desc",
         }
         rows = fetch_works_for_params(client, params, MAX_RESULTS_PER_QUERY)
-        eligible = [work for work in rows if work.get("id") and work_matches_topic(work, topic)]
+        eligible = [work for work in rows if eligible_sample(work)]
         before = len(collected)
         for work in eligible:
             collected[work["id"]] = work
         logging.info(
-            "Sample %s sort=%s query=%s: fetched=%s eligible=%s new_ids=%s",
+            "Sample %s sort=%s query=%s: fetched=%s eligible=%s new_ids=%s future_year=%s",
             topic["slug"], params["sort"], params[search_field],
             len(rows), len(eligible), len(collected) - before,
+            sum(sample_year(work) > current_year for work in rows),
         )
 
     works = list(collected.values())[:max_works]

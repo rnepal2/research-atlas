@@ -134,6 +134,9 @@ def main() -> None:
     coverage = artifact["coverage"]
     require(coverage.get("configuredTopics", 0) >= len(topics), "Coverage is missing configured topic count")
     require(coverage.get("profileCompletionRate", 0) > 0, "Coverage profile completion rate is missing")
+    empty_topics = [topic["slug"] for topic in topics if topic.get("quality", {}).get("worksCollected", 0) <= 0]
+    require(not empty_topics, "No topic-relevant sampled works for: " + ", ".join(empty_topics)
+            + ". See per-topic processing rejection counts above; publication blocked.")
     require(coverage.get("averageWorksPerProfile", 0) > 0, "Coverage average works per profile is missing")
     require(coverage.get("minimumWorksPerProfile", 0) > 0, "Coverage minimum works per profile is missing")
     require(coverage.get("medianWorksPerProfile", 0) > 0, "Coverage median works per profile is missing")

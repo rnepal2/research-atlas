@@ -896,16 +896,24 @@ def trending_explanation(topic: dict[str, Any]) -> str:
 
 def process_topic(topic: dict[str, Any], raw_dir: Path, current_year: int) -> dict[str, Any]:
     raw_works = read_jsonl(raw_dir / topic["slug"] / "works.jsonl")
-    candidates = {
-        work.get("id"): work
-        for work in raw_works
-        if work.get("id") and publication_year(work) <= current_year and work_matches_topic(work, topic)
-    }.values()
+    reasons = Counter()
+    candidates = {}
+    for work in raw_works:
+        if not work.get("id"):
+            reasons["missing_id"] += 1
+        elif publication_year(work) > current_year:
+            reasons["future_year"] += 1
+        elif not work_matches_topic(work, topic):
+            reasons["irrelevant"] += 1
+        else:
+            if work["id"] in candidates:
+                reasons["duplicate_id"] += 1
+            candidates[work["id"]] = work
     # OpenAlex occasionally has distinct IDs for duplicate repository records.
     # Retain one best record per exact normalized title so duplicate uploads
     # cannot create artificial repeated-activity signals.
     by_title: dict[str, dict[str, Any]] = {}
-    for work in candidates:
+    for work in candidates.values():
         title = canonical_work_title(work)
         existing = by_title.get(title)
         source = (work.get("primary_location") or {}).get("source") or {}
@@ -919,6 +927,10 @@ def process_topic(topic: dict[str, Any], raw_dir: Path, current_year: int) -> di
         if existing is None or quality > existing_quality:
             by_title[title] = work
     works = list(by_title.values())
+    reasons["duplicate_title"] = len(candidates) - len(works)
+    print(f"Processed {topic['slug']}: raw={len(raw_works)} retained={len(works)} "
+          + " ".join(f"{key}={reasons[key]}" for key in
+                     ("missing_id", "future_year", "irrelevant", "duplicate_id", "duplicate_title")), flush=True)
 
     yearly_counts = read_json(raw_dir / topic["slug"] / "yearly_counts.json")
     yearly = build_yearly_metrics(works, current_year, yearly_counts)
