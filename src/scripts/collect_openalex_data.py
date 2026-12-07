@@ -264,52 +264,40 @@ def collect_works(client: OpenAlexClient, topic: dict[str, Any], output_dir: Pat
     if topic_ids:
         filter_value += f",topics.id:{'|'.join(topic_ids)}"
 
-    # Topics can opt into the title/abstract scope and all-terms semantics
-    # used by yearly counts when broad search crowds these bounded pages
-    # with locally ineligible hits. Preserve existing requests by default.
-    # Search each curated phrase once for influential works. Keeping the
-    # phrases separate avoids broad combined searches crowding niche phrases
-    # out of the first page, while the one-page cap keeps API spend bounded.
-    for query in topic.get("keyword_queries", []):
-        params = {
-            search_field: boolean_search_query([query]) if search_field == "search.title_and_abstract" else query,
-            "filter": filter_value,
-            "sort": "cited_by_count:desc",
-        }
-        rows = fetch_works_for_params(client, params, MAX_RESULTS_PER_QUERY)
-        eligible = [work for work in rows if eligible_sample(work)]
-        before = len(collected)
-        for work in eligible:
-            collected[work["id"]] = work
-        logging.info(
-            "Sample %s sort=%s query=%s: fetched=%s eligible=%s new_ids=%s future_year=%s",
-            topic["slug"], params["sort"], params[search_field],
-            len(rows), len(eligible), len(collected) - before,
-            sum(sample_year(work) > current_year for work in rows),
-        )
+    def sample(field: str) -> None:
+        # A separate bounded page for each phrase keeps niche phrases from
+        # being crowded out by the first page of a combined query.
+        queries = [
+            (boolean_search_query([query]) if field == "search.title_and_abstract" else query,
+             "cited_by_count:desc")
+            for query in topic.get("keyword_queries", [])
+        ]
+        combined = yearly_search_query(topic)
+        if combined:
+            queries.append((combined, "publication_date:desc"))
+        for query, sort in queries:
+            if not query:
+                continue
+            params = {field: query, "filter": filter_value, "sort": sort}
+            rows = fetch_works_for_params(client, params, MAX_RESULTS_PER_QUERY)
+            eligible = [work for work in rows if eligible_sample(work)]
+            before = len(collected)
+            for work in eligible:
+                collected[work["id"]] = work
+            logging.info(
+                "Sample %s scope=%s sort=%s query=%s: fetched=%s eligible=%s new_ids=%s future_year=%s",
+                topic["slug"], field, sort, query,
+                len(rows), len(eligible), len(collected) - before,
+                sum(sample_year(work) > current_year for work in rows),
+            )
 
-    # Add one recency-focused page across all phrases so the sample supports
-    # current-activity metrics as well as historical impact. At the current
-    # 100-topic configuration this plan remains well below the free daily API
-    # budget, including the yearly-count searches below.
-    combined_query = yearly_search_query(topic)
-    if combined_query:
-        params = {
-            search_field: combined_query,
-            "filter": filter_value,
-            "sort": "publication_date:desc",
-        }
-        rows = fetch_works_for_params(client, params, MAX_RESULTS_PER_QUERY)
-        eligible = [work for work in rows if eligible_sample(work)]
-        before = len(collected)
-        for work in eligible:
-            collected[work["id"]] = work
-        logging.info(
-            "Sample %s sort=%s query=%s: fetched=%s eligible=%s new_ids=%s future_year=%s",
-            topic["slug"], params["sort"], params[search_field],
-            len(rows), len(eligible), len(collected) - before,
-            sum(sample_year(work) > current_year for work in rows),
-        )
+    sample(search_field)
+    # Broad OpenAlex search can rank hits whose terms occur only in full text.
+    # Retry an empty profile with the scope the local validator can inspect.
+    # Do not retry a nonempty profile or relax any eligibility/date gates.
+    if not collected and search_field == "search" and yearly_search_query(topic):
+        logging.info("Sample %s: no eligible broad-search hits, retrying title and abstract", topic["slug"])
+        sample("search.title_and_abstract")
 
     works = list(collected.values())[:max_works]
     write_jsonl(works_path, works)

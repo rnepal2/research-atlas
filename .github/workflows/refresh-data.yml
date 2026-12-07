@@ -1,6 +1,10 @@
 name: Refresh OpenAlex Data
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - data/config/topics.yaml
   schedule:
     - cron: "17 07 * * 1"
   workflow_dispatch:

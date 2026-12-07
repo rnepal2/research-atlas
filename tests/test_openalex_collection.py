@@ -74,27 +74,64 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(works, [good])
         self.assertTrue(all(',topics.id:T1' in p['filter'] for p in calls))
 
-    def test_other_configured_topic_preserves_existing_requests(self):
+    def test_nonempty_default_topic_preserves_existing_requests(self):
         topics = collector.load_config(Path('data/config/topics.yaml'))
         self.assertEqual([t['slug'] for t in topics
                           if 'sample_search_field' in t.get('collection', {})],
-                         ['materials-informatics'])
+                         ['epigenomics', 'materials-informatics', 'renal-cell-carcinoma'])
         topic = next(t for t in topics if t['slug'] == 'perovskite-solar-cells')
         calls = []
+        title = next(iter(topic['keyword_queries']))
+        work = {'id': 'W1', 'title': title,
+                'topics': [{'id': item} for item in topic.get('openalex_topic_ids', [])]}
 
         class Client:
             def get(self, path, params):
                 calls.append(params)
-                return {'results': [], 'meta': {}}
+                return {'results': [work], 'meta': {}}
 
         with tempfile.TemporaryDirectory() as directory:
-            collector.collect_works(Client(), topic, Path(directory), None)
+            self.assertEqual(collector.collect_works(Client(), topic, Path(directory), None), [work])
         queries = topic['keyword_queries']
         self.assertEqual([p['search'] for p in calls], queries + [collector.yearly_search_query(topic)])
         self.assertEqual([p['sort'] for p in calls],
                          ['cited_by_count:desc'] * len(queries) + ['publication_date:desc'])
         self.assertTrue(all('search.title_and_abstract' not in p for p in calls))
         self.assertTrue(all(p['per-page'] == 100 for p in calls))
+
+    def test_empty_broad_sample_falls_back_without_weakening_gates(self):
+        year = date.today().year
+        topic = {'slug': 'assigned', 'openalex_topic_ids': ['T1'],
+                 'keyword_queries': ['materials informatics']}
+        good = {'id': 'W1', 'title': 'Materials informatics', 'topics': [{'id': 'T1'}],
+                'publication_year': year}
+        wrong = [dict(good, id='W2', topics=[{'id': 'T2'}]),
+                 dict(good, id='W3', publication_year=year + 1),
+                 dict(good, id='W4', title='Unrelated title')]
+        calls = []
+
+        class Client:
+            def get(self, path, params):
+                calls.append(dict(params))
+                rows = wrong if 'search' in params else [*wrong, good, good]
+                return {'results': rows, 'meta': {'next_cursor': 'another-page'}}
+
+        # A full first page simulates the live one-page cap, even when OpenAlex
+        # returns a cursor. Duplicate IDs must still yield a single work.
+        class FullPageClient(Client):
+            def get(self, path, params):
+                payload = super().get(path, params)
+                rows = payload['results']
+                return dict(payload, results=rows + [rows[0]] * (100 - len(rows)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(collector.collect_works(FullPageClient(), topic, Path(directory), None), [good])
+        self.assertEqual(len(calls), 4)
+        self.assertEqual([p['sort'] for p in calls],
+                         ['cited_by_count:desc', 'publication_date:desc'] * 2)
+        self.assertTrue(all('search' in p for p in calls[:2]))
+        self.assertTrue(all(p['search.title_and_abstract'] == '(materials AND informatics)' for p in calls[2:]))
+        self.assertTrue(all(p['filter'] == f'publication_year:{year - 9}-{year},topics.id:T1' for p in calls))
 
     def test_invalid_sample_search_field_is_rejected_before_request(self):
         topic = {'slug': 'invalid', 'collection': {'sample_search_field': 'typo'}}

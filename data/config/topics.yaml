@@ -571,7 +571,7 @@ topics:
       - epigenomics chromatin accessibility
       - DNA methylation epigenomics
       - regulatory genomics disease
-    collection: { years_back: 10, max_works: 160 }
+    collection: { sample_search_field: search.title_and_abstract, years_back: 10, max_works: 160 }
 
   - slug: spatial-transcriptomics
     label: Spatial Transcriptomics
@@ -1005,7 +1005,7 @@ topics:
       - kidney cancer checkpoint inhibitor
       - metastatic renal cell carcinoma targeted therapy
       - renal cell carcinoma biomarkers
-    collection: { years_back: 10, max_works: 240 }
+    collection: { sample_search_field: search.title_and_abstract, years_back: 10, max_works: 240 }
 
   - slug: hepatocellular-carcinoma
     label: Hepatocellular Carcinoma
