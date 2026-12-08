@@ -57,6 +57,29 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(samples[-1]['sort'], 'publication_date:desc')
         self.assertTrue(all(p['per-page'] == 100 for p in samples))
 
+    def test_synthetic_data_scoped_sample_has_recent_eligible_work(self):
+        """A nonempty broad sample can contain only a stale work."""
+        topic = next(t for t in collector.load_config(Path('data/config/topics.yaml'))
+                     if t['slug'] == 'synthetic-data')
+        year = date.today().year
+        stale = {'id': 'W1', 'title': 'Synthetic data privacy', 'publication_year': year - 8}
+        fresh = dict(stale, id='W2', publication_year=year)
+        irrelevant = dict(fresh, id='W3', title='Unrelated data')
+        future = dict(fresh, id='W4', publication_year=year + 1)
+        calls = []
+
+        class Client:
+            def get(self, path, params):
+                calls.append(params)
+                rows = [stale, fresh, irrelevant, future] if 'search.title_and_abstract' in params else [stale]
+                return {'results': rows, 'meta': {}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            works = collector.collect_works(Client(), topic, Path(directory), None)
+        self.assertEqual(works, [stale, fresh])
+        self.assertEqual(len(calls), len(topic['keyword_queries']) + 1)
+        self.assertTrue(all('search' not in params for params in calls))
+
     def test_sampling_keeps_topic_assignment_and_local_eligibility(self):
         topic = {'slug': 'assigned', 'openalex_topic_ids': ['T1'],
                  'keyword_queries': ['materials informatics']}
@@ -78,7 +101,7 @@ class CollectionTests(unittest.TestCase):
         topics = collector.load_config(Path('data/config/topics.yaml'))
         self.assertEqual([t['slug'] for t in topics
                           if 'sample_search_field' in t.get('collection', {})],
-                         ['epigenomics', 'materials-informatics', 'renal-cell-carcinoma'])
+                         ['epigenomics', 'materials-informatics', 'synthetic-data', 'renal-cell-carcinoma'])
         topic = next(t for t in topics if t['slug'] == 'perovskite-solar-cells')
         calls = []
         title = next(iter(topic['keyword_queries']))

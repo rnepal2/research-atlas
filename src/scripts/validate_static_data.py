@@ -156,15 +156,21 @@ def main() -> None:
     for row in artifact["trending"]:
         require(row.get("signalDrivers"), f"{row.get('slug', 'trending row')} has no signal drivers")
         require(row.get("qualityLabel"), f"{row.get('slug', 'trending row')} has no quality label")
+    failures = []
     for topic in topics:
-        validate_topic(topic)
-        if artifact.get('version') == 2:
-            quality = topic['quality']
-            require(bool(quality.get('aggregateObservedAt')), f'{topic["slug"]} has no aggregate observation date')
-            query = quality.get('aggregateQuery') or {}
-            require(bool(query.get('filter')), f'{topic["slug"]} has no inspectable annual query')
-            if quality['yearlyCountSource'] == 'curated-search':
-                require(bool(query.get('search.title_and_abstract')), f'{topic["slug"]} does not use a declared title-and-abstract aggregate query')
+        try:
+            validate_topic(topic)
+            if artifact.get('version') == 2:
+                quality = topic['quality']
+                require(bool(quality.get('aggregateObservedAt')), f'{topic["slug"]} has no aggregate observation date')
+                query = quality.get('aggregateQuery') or {}
+                require(bool(query.get('filter')), f'{topic["slug"]} has no inspectable annual query')
+                if quality['yearlyCountSource'] == 'curated-search':
+                    require(bool(query.get('search.title_and_abstract')), f'{topic["slug"]} does not use a declared title-and-abstract aggregate query')
+        except SystemExit as exc:
+            failures.append(str(exc))
+    if failures:
+        raise SystemExit("Invalid topic profiles; publication blocked:\n" + "\n".join(failures))
     if len(topics) >= 20:
         current_year = date.today().year
         current_year_peaks = sum(

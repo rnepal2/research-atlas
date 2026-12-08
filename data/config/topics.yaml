@@ -795,7 +795,7 @@ topics:
       - synthetic data privacy
       - data augmentation generative models
       - synthetic training data large language models
-    collection: { years_back: 10, max_works: 220 }
+    collection: { years_back: 10, max_works: 220, sample_search_field: "search.title_and_abstract" }
 
   - slug: ai-for-science
     label: AI for Science
