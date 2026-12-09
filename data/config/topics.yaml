@@ -514,7 +514,7 @@ topics:
       - synthetic biology metabolic engineering
       - engineered cells synthetic biology
       - biological circuits synthetic biology
-    collection: { years_back: 10, max_works: 160 }
+    collection: { years_back: 10, max_works: 160, sample_search_field: search.title_and_abstract }
 
   - slug: microbiome
     label: Microbiome

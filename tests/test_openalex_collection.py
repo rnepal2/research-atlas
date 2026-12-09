@@ -80,6 +80,30 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(len(calls), len(topic['keyword_queries']) + 1)
         self.assertTrue(all('search' not in params for params in calls))
 
+    def test_synthetic_biology_scoped_sample_retains_affiliated_work(self):
+        topic = next(t for t in collector.load_config(Path('data/config/topics.yaml'))
+                     if t['slug'] == 'synthetic-biology')
+        year = date.today().year
+        unaffiliated = {'id': 'W1', 'title': 'Metabolic engineering in synthetic biology',
+                        'publication_year': year, 'authorships': []}
+        affiliated = dict(unaffiliated, id='W2', authorships=[
+            {'institutions': [{'id': 'https://openalex.org/I1'}]}])
+        irrelevant = dict(affiliated, id='W3', title='Unrelated research')
+        calls = []
+
+        class Client:
+            def get(self, path, params):
+                calls.append(params)
+                rows = ([unaffiliated, affiliated, irrelevant]
+                        if 'search.title_and_abstract' in params else [unaffiliated])
+                return {'results': rows, 'meta': {}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            works = collector.collect_works(Client(), topic, Path(directory), 1000)
+        self.assertEqual(works, [unaffiliated, affiliated])
+        self.assertEqual(len(calls), len(topic['keyword_queries']) + 1)
+        self.assertTrue(all('search.title_and_abstract' in params for params in calls))
+
     def test_sampling_keeps_topic_assignment_and_local_eligibility(self):
         topic = {'slug': 'assigned', 'openalex_topic_ids': ['T1'],
                  'keyword_queries': ['materials informatics']}
@@ -99,9 +123,10 @@ class CollectionTests(unittest.TestCase):
 
     def test_nonempty_default_topic_preserves_existing_requests(self):
         topics = collector.load_config(Path('data/config/topics.yaml'))
-        self.assertEqual([t['slug'] for t in topics
-                          if 'sample_search_field' in t.get('collection', {})],
-                         ['epigenomics', 'materials-informatics', 'synthetic-data', 'renal-cell-carcinoma'])
+        self.assertEqual({t['slug'] for t in topics
+                          if 'sample_search_field' in t.get('collection', {})},
+                         {'epigenomics', 'materials-informatics', 'synthetic-biology',
+                          'synthetic-data', 'renal-cell-carcinoma'})
         topic = next(t for t in topics if t['slug'] == 'perovskite-solar-cells')
         calls = []
         title = next(iter(topic['keyword_queries']))
