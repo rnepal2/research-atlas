@@ -30,9 +30,10 @@ class RefreshYearBoundsTests(unittest.TestCase):
         calls, stages = [], []
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            slugs = [f'topic-{i:02}' for i in range(20)] if mode in {'peaks', 'tampered'} else ['one', 'two', 'three']
             topics = [{'slug': slug, 'label': slug, 'domain': 'Physical Sciences',
                        'description': 'Synthetic materials fixture', 'field': 'Materials Science', 'keyword_queries': ['materials informatics'],
-                       'openalex_topic_ids': []} for slug in ['one', 'two', 'three']]
+                       'openalex_topic_ids': []} for slug in slugs]
             config = root / 'topics.yaml'
             config.write_text(yaml.safe_dump({'topics': topics}))
             if mode == 'cached':
@@ -42,7 +43,7 @@ class RefreshYearBoundsTests(unittest.TestCase):
             def get(session, url, params, timeout):
                 calls.append(dict(params))
                 if 'group_by' in params:
-                    payload = {'group_by': [{'key': str(year), 'count': 10}, {'key': str(year - 1), 'count': 20}, {'key': str(year - 4), 'count': 2}], 'meta': {'count': 10}}
+                    payload = {'group_by': [{'key': str(year), 'count': 30 if mode in {'peaks', 'tampered'} else 10}, {'key': str(year - 1), 'count': 20}, {'key': str(year - 4), 'count': 2}], 'meta': {'count': 10}}
                 else:
                     # Unbounded newest-page queries can be entirely future-dated.
                     bounded = params['filter'] == f'publication_year:{year - 9}-{year}'
@@ -60,6 +61,12 @@ class RefreshYearBoundsTests(unittest.TestCase):
 
             def run_stage(command):
                 stages.append(Path(command[1]).name)
+                if stages[-1] == 'validate_static_data.py' and mode == 'tampered':
+                    file = root / 'processed' / 'atlas.json'
+                    atlas = json.loads(file.read_text())
+                    next(r for r in atlas['topics'][0]['yearlyMetrics'] if r['year'] == year)['works'] = 31
+                    file.write_text(json.dumps(atlas))
+
                 with patch.object(sys, 'argv', command[1:]):
                     namespace = runpy.run_path(command[1], run_name='fixture_stage')
                     if stages[-1] == 'sync_public_data.py':
@@ -80,6 +87,10 @@ class RefreshYearBoundsTests(unittest.TestCase):
                         refresh_data.main()
                     self.assertFalse((root / 'public/data/atlas.json').exists())
                     self.assertNotIn('sync_public_data.py', stages)
+                elif mode == 'tampered':
+                    with self.assertRaisesRegex(SystemExit, 'annual OpenAlex counts differ from the response'):
+                        refresh_data.main()
+                    self.assertNotIn('sync_public_data.py', stages)
                 else:
                     refresh_data.main()
                     artifact = json.loads((root / 'public/data/atlas-index.json').read_text())
@@ -88,7 +99,7 @@ class RefreshYearBoundsTests(unittest.TestCase):
                 for topic in topics:
                     rows = collector.read_jsonl(root / 'raw' / topic['slug'] / 'works.jsonl')
                     self.assertTrue(all(row['publication_year'] <= year for row in rows))
-                self.assertIn('Processed one:', output.getvalue())
+                self.assertIn(f'Processed {slugs[0]}:', output.getvalue())
                 self.assertIn('future_year=', output.getvalue())
             self.assertIn('validate_static_data.py', stages)
             self.assertTrue(all(p['filter'] == f'publication_year:>{year - 10}'
@@ -99,3 +110,19 @@ class RefreshYearBoundsTests(unittest.TestCase):
     def test_cached_future_is_removed_and_current_reused(self): self.exercise('cached')
     def test_future_only_remains_blocked(self): self.exercise('future-only')
     def test_genuinely_empty_remains_blocked(self): self.exercise('empty')
+
+    def test_source_backed_current_year_peaks_publish(self): self.exercise('peaks')
+    def test_altered_annual_total_blocks_publication(self): self.exercise('tampered')
+
+    def test_openalex_year_buckets_reject_bad_evidence(self):
+        y = date.today().year
+        for groups in (None, [], [{'key': str(y), 'count': -1}],
+                       [{'key': str(y), 'count': 1}, {'key': str(y), 'count': 2}]):
+            with self.subTest(groups=groups), self.assertRaises(ValueError):
+                collector.annual_rows(groups, 100, y - 9, y)
+
+    def test_openalex_year_buckets_exclude_future_and_preserve_zeros(self):
+        y = date.today().year
+        rows = collector.annual_rows([{'key': str(y), 'count': 25},
+                                      {'key': str(y + 1), 'count': 80}], 105, y - 9, y)
+        self.assertEqual([r['works'] for r in rows], [0] * 9 + [25])
