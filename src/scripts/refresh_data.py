@@ -157,7 +157,8 @@ def main() -> None:
         process.append("--topic-artifacts")
     run(process)
 
-    run([sys.executable, str(SCRIPT_DIR / "validate_static_data.py"), *validation_args])
+    evidence_args = ["--config", args.config, "--annual-evidence-dir", args.raw_dir] if not args.skip_collect else []
+    run([sys.executable, str(SCRIPT_DIR / "validate_static_data.py"), *validation_args, *evidence_args])
     run(
         [
             sys.executable,
