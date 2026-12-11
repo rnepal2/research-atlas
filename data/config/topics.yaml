@@ -1,3 +1,4 @@
+# Live refresh validates each annual trend against its configured OpenAlex query and year groups.
 topics:
   - slug: large-language-models
     label: Large Language Models
