@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.scripts.collect_openalex_data import annual_rows, yearly_aggregate_query
 
 
 TOPIC_KEYS = {
@@ -97,6 +101,28 @@ def validate_topic(topic: dict[str, Any]) -> None:
     require(topic.get("paperCollections", {}).get("recentImpact"), f"{topic['slug']} has no recent-impact papers")
 
 
+
+def validate_annual_evidence(topic, config, raw_dir, current_year):
+    slug = topic["slug"]
+    source, query = yearly_aggregate_query(config, current_year)
+    quality = topic["quality"]
+    try:
+        raw = json.loads((raw_dir / slug / "yearly_counts.json").read_text())
+        first_year = current_year - int(config.get("collection", {}).get("years_back", 10)) + 1
+        expected = annual_rows(raw.get("sourceGroups"), raw.get("sourceTotal"), first_year, current_year)
+        expected = {r["year"]: r["works"] for r in expected}
+    except (OSError, ValueError, AttributeError) as exc:
+        raise SystemExit(f"{slug} has invalid annual OpenAlex evidence: {exc}") from None
+    require(raw.get("source") == quality.get("yearlyCountSource") == source
+            and raw.get("query") == quality.get("aggregateQuery") == query,
+            f"{slug} has mismatched annual OpenAlex query")
+    require(bool(raw.get("generatedAt")) and raw.get("generatedAt") == quality.get("aggregateObservedAt"),
+            f"{slug} has mismatched annual OpenAlex observation time")
+    published = {r["year"]: r["works"] for r in topic["yearlyMetrics"]}
+    require(set(published) <= set(expected) and all(
+        type(count) is int and count == expected[year] for year, count in published.items()
+    ), f"{slug} annual OpenAlex counts differ from the response")
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Validate the static Research Atlas artifact.")
     parser.add_argument("--artifact", default="data/processed/atlas.json")
@@ -108,6 +134,7 @@ def main() -> None:
     parser.add_argument("--max-topic-file-mb", type=float, default=0.5)
     parser.add_argument("--config", default="data/config/topics.yaml")
     parser.add_argument("--require-complete-config", action="store_true")
+    parser.add_argument("--annual-evidence-dir", type=Path)
     args = parser.parse_args()
 
     artifact_path = Path(args.artifact)
@@ -121,10 +148,11 @@ def main() -> None:
         require(artifact.get('metricContractVersion') == '2', 'Schema 2 requires versioned metric definitions')
         require(bool(artifact.get('processedAt')), 'Schema 2 requires a processing timestamp')
     require(len(topics) >= args.min_topics, f"Expected at least {args.min_topics} topics")
-    if args.require_complete_config:
+    if args.require_complete_config or args.annual_evidence_dir is not None:
         config = yaml.safe_load(Path(args.config).read_text()) or {}
         configured_topics = config.get("topics", []) if isinstance(config, dict) else config
-        require(
+        config_by_slug = {topic["slug"]: topic for topic in configured_topics}
+        require(not args.require_complete_config or
             len(topics) == len(configured_topics),
             f"Expected all {len(configured_topics)} configured topics, found {len(topics)}",
         )
@@ -157,9 +185,13 @@ def main() -> None:
         require(row.get("signalDrivers"), f"{row.get('slug', 'trending row')} has no signal drivers")
         require(row.get("qualityLabel"), f"{row.get('slug', 'trending row')} has no quality label")
     failures = []
+    current_year = date.today().year
     for topic in topics:
         try:
             validate_topic(topic)
+            if args.annual_evidence_dir is not None:
+                require(topic["slug"] in config_by_slug, f"{topic['slug']} is not configured")
+                validate_annual_evidence(topic, config_by_slug[topic["slug"]], args.annual_evidence_dir, current_year)
             if artifact.get('version') == 2:
                 quality = topic['quality']
                 require(bool(quality.get('aggregateObservedAt')), f'{topic["slug"]} has no aggregate observation date')
@@ -172,16 +204,18 @@ def main() -> None:
     if failures:
         raise SystemExit("Invalid topic profiles; publication blocked:\n" + "\n".join(failures))
     if len(topics) >= 20:
-        current_year = date.today().year
         current_year_peaks = sum(
             next(row["works"] for row in topic["yearlyMetrics"] if row["year"] == current_year)
             >= max(row["works"] for row in topic["yearlyMetrics"])
             for topic in topics
         )
         require(
-            current_year_peaks / len(topics) < 0.8,
+            args.annual_evidence_dir is not None or current_year_peaks / len(topics) < 0.8,
             "Current year peaks across most topics; yearly metrics may be derived from a newest-work sample",
         )
+
+    if args.annual_evidence_dir is not None:
+        print(f"Verified annual counts against OpenAlex year groups for {len(topics)} topics")
 
     print(f"Validated {artifact_path} with {len(topics)} topics")
 
