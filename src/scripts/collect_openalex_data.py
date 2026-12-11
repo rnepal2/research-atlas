@@ -309,8 +309,7 @@ def yearly_search_query(topic: dict[str, Any]) -> str:
     return boolean_search_query(topic.get('keyword_queries', []))
 
 
-def collect_yearly_counts(client: OpenAlexClient, topic: dict[str, Any], output_dir: Path) -> None:
-    current_year = date.today().year
+def yearly_aggregate_query(topic: dict[str, Any], current_year: int) -> tuple[str, dict[str, Any]]:
     years_back = int(topic.get("collection", {}).get("years_back", 10))
     min_year = current_year - years_back
     topic_ids = [short_openalex_id(value) for value in topic.get("openalex_topic_ids", [])]
@@ -331,18 +330,37 @@ def collect_yearly_counts(client: OpenAlexClient, topic: dict[str, Any], output_
         params["search.title_and_abstract"] = query
         source = "curated-search"
 
+    return source, params
+
+
+def annual_rows(groups: Any, total: Any, first_year: int, current_year: int) -> list[dict[str, int]]:
+    if not isinstance(groups, list) or (not groups and (type(total) is not int or total != 0)):
+        raise ValueError("missing OpenAlex year groups")
+    values = {}
+    for row in groups:
+        if not isinstance(row, dict) or type(row.get("count")) is not int or row["count"] < 0:
+            raise ValueError("invalid OpenAlex year count")
+        key = str(row.get("key", ""))
+        if not key.isascii() or not key.isdigit():
+            raise ValueError("invalid OpenAlex publication year")
+        year = int(key)
+        if year < first_year or year in values:
+            raise ValueError("out-of-scope or duplicate OpenAlex publication year")
+        values[year] = row["count"]
+    return [{"year": year, "works": values.get(year, 0)} for year in range(first_year, current_year + 1)]
+
+
+def collect_yearly_counts(client: OpenAlexClient, topic: dict[str, Any], output_dir: Path) -> None:
+    current_year = date.today().year
+    source, params = yearly_aggregate_query(topic, current_year)
     payload = client.get("works", params, use_cache=False)
-    groups = payload.get('group_by')
-    if not isinstance(groups, list) or (not groups and payload.get('meta', {}).get('count') != 0):
-        raise RuntimeError(f'{topic["slug"]} returned no verifiable annual aggregate payload')
-    if any(int(row.get('count', -1)) < 0 for row in groups):
-        raise RuntimeError(f'{topic["slug"]} returned invalid annual counts')
-    values = {
-        int(row["key"]): int(row["count"])
-        for row in groups
-        if str(row.get("key", "")).isdigit() and min_year < int(row["key"]) <= current_year
-    }
-    counts = [{"year": year, "works": values.get(year, 0)} for year in range(min_year + 1, current_year + 1)]
+    groups = payload.get("group_by")
+    total = payload.get("meta", {}).get("count")
+    first_year = current_year - int(topic.get("collection", {}).get("years_back", 10)) + 1
+    try:
+        counts = annual_rows(groups, total, first_year, current_year)
+    except ValueError as e:
+        raise RuntimeError(f"{topic['slug']}: invalid OpenAlex annual aggregate: {e}") from None
     write_json(
         output_dir / topic["slug"] / "yearly_counts.json",
         {
@@ -351,6 +369,8 @@ def collect_yearly_counts(client: OpenAlexClient, topic: dict[str, Any], output_
             "query": params,
             "querySemantics": "Topic assignments, or AND within curated title/abstract term sets and OR between sets. API stemming can differ from local eligibility.",
             "years": counts,
+            "sourceGroups": groups,
+            "sourceTotal": total,
         },
     )
     logging.info("Collected %s yearly count rows for %s", len(counts), topic["slug"])
