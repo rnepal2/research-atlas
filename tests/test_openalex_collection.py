@@ -8,6 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.scripts import collect_openalex_data as collector
+from src.scripts.process_openalex_data import process_topic
+from src.scripts.validate_static_data import validate_topic
 
 
 class CollectionTests(unittest.TestCase):
@@ -104,6 +106,56 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(len(calls), len(topic['keyword_queries']) + 1)
         self.assertTrue(all('search.title_and_abstract' in params for params in calls))
 
+    def test_photonic_quantum_cold_refresh_does_not_stop_at_one_unaffiliated_hit(self):
+        topic = next(t for t in collector.load_config(Path('data/config/topics.yaml'))
+                     if t['slug'] == 'photonic-quantum-computing')
+        unscoped = dict(topic, collection={k: v for k, v in topic['collection'].items()
+                                          if k != 'sample_search_field'})
+        year = date.today().year
+        lone = {'id': 'https://openalex.org/W1', 'title': 'Linear optical quantum computing',
+                'publication_year': year, 'authorships': []}
+        affiliations = [{'author': {'id': 'https://openalex.org/A1', 'display_name': 'Jane Smith'},
+                         'institutions': [{'id': 'https://openalex.org/I1',
+                                           'display_name': 'Photonics Institute',
+                                           'country_code': 'US', 'type': 'education'}]}]
+        first = dict(lone, id='https://openalex.org/W2', authorships=affiliations,
+                     title='Integrated photonics for photonic quantum computing')
+        second = dict(first, id='https://openalex.org/W3', title='Single photon source for quantum computing')
+        off_topic = dict(first, id='https://openalex.org/W4', title='Marine animal ecology')
+        future = dict(first, id='https://openalex.org/W5', publication_year=year + 1)
+        calls = []
+
+        class Client:
+            def get(self, path, params, use_cache=True):
+                calls.append(dict(params))
+                if 'group_by' in params:
+                    return {'group_by': [{'key': str(y), 'count': 7} for y in range(year - 9, year + 1)],
+                            'meta': {'count': 70}}
+                rows = [first, second, off_topic, future] if 'search.title_and_abstract' in params else [lone]
+                return {'results': rows, 'meta': {}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            failed, fixed = root / 'broad', root / 'scoped'
+            client = Client()
+            self.assertEqual(collector.collect_works(client, unscoped, failed, 1000), [lone])
+            collector.collect_yearly_counts(client, unscoped, failed)
+            with self.assertRaisesRegex(SystemExit, 'no institution network nodes'):
+                validate_topic(process_topic(unscoped, failed, year))
+            broad_calls, calls[:] = calls.copy(), []
+            self.assertEqual(collector.collect_works(client, topic, fixed, 1000), [first, second])
+            collector.collect_yearly_counts(client, topic, fixed)
+            profile = process_topic(topic, fixed, year)
+            validate_topic(profile)
+            self.assertEqual([n['openalexId'] for n in profile['institutionNetwork']['nodes']],
+                             ['https://openalex.org/I1'])
+
+        self.assertEqual([p for p in calls if 'group_by' in p],
+                         [p for p in broad_calls if 'group_by' in p])
+        samples = [p for p in calls if 'group_by' not in p]
+        self.assertEqual(len(samples), len(topic['keyword_queries']) + 1)
+        self.assertTrue(all('search.title_and_abstract' in p and 'search' not in p for p in samples))
+
     def test_sampling_keeps_topic_assignment_and_local_eligibility(self):
         topic = {'slug': 'assigned', 'openalex_topic_ids': ['T1'],
                  'keyword_queries': ['materials informatics']}
@@ -126,7 +178,7 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual({t['slug'] for t in topics
                           if 'sample_search_field' in t.get('collection', {})},
                          {'epigenomics', 'materials-informatics', 'synthetic-biology',
-                          'synthetic-data', 'renal-cell-carcinoma'})
+                          'synthetic-data', 'renal-cell-carcinoma', 'photonic-quantum-computing'})
         topic = next(t for t in topics if t['slug'] == 'perovskite-solar-cells')
         calls = []
         title = next(iter(topic['keyword_queries']))

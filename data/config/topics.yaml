@@ -1366,7 +1366,7 @@ topics:
       - linear optical quantum computing
       - quantum photonics qubits
       - single photon source quantum computing
-    collection: { years_back: 10, max_works: 220 }
+    collection: { years_back: 10, max_works: 220, sample_search_field: search.title_and_abstract }
 
   - slug: topological-materials
     label: Topological Materials
