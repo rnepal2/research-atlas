@@ -5,8 +5,12 @@ on:
     branches: [main]
     paths:
       - data/config/topics.yaml
+      - .github/workflows/refresh-data.yml
+      - src/scripts/collect_openalex_data.py
+      - src/scripts/refresh_checkpoint.py
+      - src/scripts/refresh_data.py
   schedule:
-    - cron: "17 07 * * 1"
+    - cron: "17 07 * * *"
   workflow_dispatch:
     inputs:
       max_works:
@@ -30,12 +34,40 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      - name: Identify refresh batch
+        id: batch
+        env:
+          MAX_WORKS: ${{ inputs.max_works || '1000' }}
+          INPUT_HASH: ${{ hashFiles('data/config/topics.yaml', 'src/scripts/*.py', 'src/analytics/*.py') }}
+        run: |
+          [[ "$MAX_WORKS" =~ ^[1-9][0-9]{0,3}$ ]]
+          batch="$(date -u +%G-W%V-%Y)-${MAX_WORKS}-${INPUT_HASH}"
+          echo "id=$batch" >> "$GITHUB_OUTPUT"
+          # Do not re-label a completed batch as fresh, even on manual dispatch.
+          base="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}"
+          published="$(curl -fsSL --max-time 15 "$base/data/refresh-batch.txt?run=$GITHUB_RUN_ID" || true)"
+          if [[ "$published" == "$batch" ]]; then
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore completed topic data
+        id: checkpoint
+        if: steps.batch.outputs.skip != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .atlas-refresh-checkpoint
+          key: atlas-checkpoint-${{ steps.batch.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            atlas-checkpoint-${{ steps.batch.outputs.id }}-
+
       - name: Setup Python
+        if: steps.batch.outputs.skip != 'true'
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Setup Node
+        if: steps.batch.outputs.skip != 'true'
         uses: actions/setup-node@v5
         with:
           node-version: 22
@@ -43,18 +75,22 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       - name: Install Python dependencies
+        if: steps.batch.outputs.skip != 'true'
         run: python -m pip install -r requirements.txt
 
       - name: Install frontend dependencies
+        if: steps.batch.outputs.skip != 'true'
         working-directory: frontend
         run: npm ci
 
       - name: Verify OpenAlex credentials
+        if: steps.batch.outputs.skip != 'true'
         env:
           OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
         run: test -n "$OPENALEX_API_KEY" || (echo "OPENALEX_API_KEY is not configured" && exit 1)
 
       - name: Refresh and validate data
+        if: steps.batch.outputs.skip != 'true'
         id: refresh
         env:
           OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
@@ -62,10 +98,25 @@ jobs:
         run: >-
           ./src/refresh_data.sh
           --max-works "$MAX_WORKS"
+          --raw-dir .atlas-refresh-checkpoint
+          --checkpoint-id "${{ steps.batch.outputs.id }}"
           --min-interval 0.5
           --max-attempts 2
           --max-retry-wait 15
           --require-complete-config
+
+      - name: Save completed topic data
+        if: ${{ !cancelled() && steps.batch.outputs.skip != 'true' && steps.checkpoint.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .atlas-refresh-checkpoint
+          key: ${{ steps.checkpoint.outputs.cache-primary-key }}
+
+      - name: Mark refresh deferred
+        if: steps.refresh.outputs.outcome == 'deferred'
+        run: |
+          echo "::error::Refresh did not publish; completed topics are checkpointed for the next daily attempt."
+          exit 1
 
       - name: Build static site
         if: steps.refresh.outputs.outcome == 'fresh'
@@ -84,6 +135,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           touch frontend/dist/.nojekyll
+          printf '%s\n' '${{ steps.batch.outputs.id }}' > frontend/dist/data/refresh-batch.txt
           cd frontend/dist
           git init --initial-branch=gh-pages
           git config user.name "github-actions[bot]"

@@ -6,6 +6,8 @@ import hashlib
 import json
 import logging
 import os
+import shutil
+import tempfile
 import sys
 import time
 from datetime import date, datetime, timezone
@@ -20,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from src.analytics.work_relevance import work_matches_topic, boolean_search_query
+from src.scripts.refresh_checkpoint import completed, has_affiliated_work, mark_completed, topic_dir
 
 
 BASE_URL = "https://api.openalex.org"
@@ -121,8 +124,13 @@ class OpenAlexClient:
                         f"OpenAlex remained unavailable with HTTP {response.status_code}; using the last complete cached snapshot."
                     )
                 retry_after = response.headers.get("retry-after")
-                wait = min(self.max_retry_wait, int(retry_after) if retry_after and retry_after.isdigit() else 2**attempt)
-                logging.warning("OpenAlex %s for %s; retrying in %ss", response.status_code, response.url, wait)
+                requested = int(retry_after) if retry_after and retry_after.isdigit() else None
+                if requested is not None and requested > self.max_retry_wait:
+                    raise OpenAlexCollectionDeferredError(
+                        f"OpenAlex requested a {requested}s retry delay; deferring to the next attempt."
+                    )
+                wait = requested if requested is not None else min(self.max_retry_wait, 2**attempt)
+                logging.warning("OpenAlex HTTP %s; retrying in %ss", response.status_code, wait)
                 time.sleep(wait)
                 continue
             if response.status_code in {401, 403}:
@@ -208,6 +216,8 @@ def fetch_works_for_params(
     client: OpenAlexClient,
     params: dict[str, Any],
     max_works: int,
+    *,
+    strict: bool = False,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     cursor = "*"
@@ -219,6 +229,8 @@ def fetch_works_for_params(
         try:
             payload = client.get("works", page_params)
         except requests.HTTPError as exc:
+            if strict:
+                raise
             logging.warning("Skipping OpenAlex works page after retries: %s", exc)
             break
         rows.extend(payload.get("results", []))
@@ -228,7 +240,7 @@ def fetch_works_for_params(
     return rows[:max_works]
 
 
-def collect_works(client: OpenAlexClient, topic: dict[str, Any], output_dir: Path, max_works_override: int | None) -> list[dict[str, Any]]:
+def collect_works(client: OpenAlexClient, topic: dict[str, Any], output_dir: Path, max_works_override: int | None, *, recover_affiliations: bool = False) -> list[dict[str, Any]]:
     current_year = date.today().year
     years_back = int(topic.get("collection", {}).get("years_back", 10))
     min_year = current_year - years_back
@@ -279,7 +291,7 @@ def collect_works(client: OpenAlexClient, topic: dict[str, Any], output_dir: Pat
             if not query:
                 continue
             params = {field: query, "filter": filter_value, "sort": sort}
-            rows = fetch_works_for_params(client, params, MAX_RESULTS_PER_QUERY)
+            rows = fetch_works_for_params(client, params, MAX_RESULTS_PER_QUERY, strict=recover_affiliations)
             eligible = [work for work in rows if eligible_sample(work)]
             before = len(collected)
             for work in eligible:
@@ -293,13 +305,18 @@ def collect_works(client: OpenAlexClient, topic: dict[str, Any], output_dir: Pat
 
     sample(search_field)
     # Broad OpenAlex search can rank hits whose terms occur only in full text.
-    # Retry an empty profile with the scope the local validator can inspect.
-    # Do not retry a nonempty profile or relax any eligibility/date gates.
-    if not collected and search_field == "search" and yearly_search_query(topic):
-        logging.info("Sample %s: no eligible broad-search hits, retrying title and abstract", topic["slug"])
+    # Retry an empty or unaffiliated production profile in the scope the
+    # local validator can inspect, without relaxing eligibility or dates.
+    unusable = not collected or (recover_affiliations and not has_affiliated_work(list(collected.values())))
+    if unusable and search_field == "search" and yearly_search_query(topic):
+        logging.info("Sample %s: broad search did not yield a usable sample, trying title and abstract", topic["slug"])
         sample("search.title_and_abstract")
 
     works = list(collected.values())[:max_works]
+    if recover_affiliations and works and not has_affiliated_work(works):
+        affiliated = next((work for work in collected.values() if has_affiliated_work([work])), None)
+        if affiliated is not None:
+            works[-1] = affiliated
     write_jsonl(works_path, works)
     logging.info("Collected %s works for %s (%+d)", len(works), topic["slug"], len(works) - existing_count)
     return works
@@ -416,7 +433,11 @@ def main() -> None:
     parser.add_argument("--max-retry-wait", type=int, help="Maximum seconds to wait between OpenAlex retries.")
     parser.add_argument("--skip-metadata", action="store_true", help="Skip topic metadata search and collect works/entities only.")
     parser.add_argument("--yearly-only", action="store_true", help="Refresh aggregate publication-year counts without collecting work samples.")
+    parser.add_argument("--checkpoint-id", help="Resume checksummed topics in an isolated full-refresh batch.")
     args = parser.parse_args()
+    if args.checkpoint_id and (args.topic or args.missing_only or args.stale_below is not None
+                               or args.limit_topics is not None or args.yearly_only or not args.skip_metadata):
+        parser.error("--checkpoint-id requires full raw collection with --skip-metadata")
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     topics = load_config(Path(args.config))
@@ -464,8 +485,36 @@ def main() -> None:
         allow_unauthenticated=args.allow_unauthenticated,
     )
     completed_topics = 0
+    quality_deferred = []
+    if args.checkpoint_id:
+        output_dir.mkdir(parents=True, exist_ok=True)
     for topic in topics:
         try:
+            if args.checkpoint_id:
+                target = topic_dir(output_dir, topic["slug"])
+                if completed(target, args.checkpoint_id):
+                    logging.info("Resumed verified topic %s", topic["slug"])
+                    completed_topics += 1
+                    continue
+                # Unmarked or corrupted data never seeds the next collection.
+                with tempfile.TemporaryDirectory(prefix="atlas-topic-") as name:
+                    stage = Path(name)
+                    collect_yearly_counts(client, topic, stage)
+                    works = collect_works(client, topic, stage, args.max_works, recover_affiliations=True)
+                    if not has_affiliated_work(works):
+                        quality_deferred.append(topic["slug"])
+                        logging.warning("Topic %s has no eligible affiliated works; will retry", topic["slug"])
+                        continue
+                    collect_entity_extracts(topic, works, stage)
+                    if target.is_symlink():
+                        target.unlink()
+                    elif target.exists():
+                        shutil.rmtree(target)
+                    # Copy before creating the marker. An interrupted copy is ineligible.
+                    shutil.copytree(topic_dir(stage, topic["slug"]), target)
+                    mark_completed(target, args.checkpoint_id)
+                completed_topics += 1
+                continue
             if not args.skip_metadata and not args.yearly_only:
                 collect_topic_metadata(client, topic, output_dir)
             collect_yearly_counts(client, topic, output_dir)
@@ -485,6 +534,7 @@ def main() -> None:
                     "topicsRequested": len(topics),
                     "topicsCompleted": completed_topics,
                     "stoppedAtTopic": topic["slug"],
+                    "qualityDeferredTopics": quality_deferred,
                     "reason": str(exc),
                     "generatedAt": datetime.now(timezone.utc).isoformat(),
                 },
@@ -494,7 +544,8 @@ def main() -> None:
         write_json(
             status_path,
             {
-                "complete": True,
+                "complete": completed_topics == len(topics),
+                "qualityDeferredTopics": quality_deferred,
                 "topicsRequested": len(topics),
                 "topicsCompleted": completed_topics,
                 "generatedAt": datetime.now(timezone.utc).isoformat(),

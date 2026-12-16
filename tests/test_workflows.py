@@ -15,12 +15,22 @@ def workflow(name):
 class WorkflowContractTests(unittest.TestCase):
     def test_weekly_refresh_runs_on_main_and_publishes_only_fresh_data(self):
         data = workflow('refresh-data.yml')
-        self.assertEqual(data['on']['schedule'][0]['cron'], '17 07 * * 1')
+        self.assertEqual(data['on']['schedule'][0]['cron'], '17 07 * * *')
         self.assertEqual(data['jobs']['refresh']['if'], "github.ref == 'refs/heads/main'")
         steps = data['jobs']['refresh']['steps']
         for name in ('Build static site', 'Validate publishable research snapshot', 'Publish gh-pages branch'):
             step = next(step for step in steps if step.get('name') == name)
             self.assertEqual(step['if'], "steps.refresh.outputs.outcome == 'fresh'")
+
+    def test_retry_checkpoint_only_contains_raw_data_and_deferral_cannot_publish(self):
+        steps = {step.get('name'): step for step in workflow('refresh-data.yml')['jobs']['refresh']['steps']}
+        restore, save = (steps[name] for name in ('Restore completed topic data', 'Save completed topic data'))
+        self.assertEqual(restore['with']['path'], '.atlas-refresh-checkpoint')
+        self.assertEqual(save['with']['path'], restore['with']['path'])
+        self.assertIn('steps.batch.outputs.id', restore['with']['restore-keys'])
+        self.assertIn('github.run_attempt', restore['with']['key'])
+        self.assertIn('exit 1', steps['Mark refresh deferred']['run'])
+        self.assertIn('--require-complete-config', steps['Refresh and validate data']['run'])
 
     def test_deployment_is_main_only_and_checks_built_snapshot(self):
         data = workflow('deploy.yml')

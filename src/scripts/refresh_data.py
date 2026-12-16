@@ -60,7 +60,11 @@ def main() -> None:
         action="store_true",
         help="Fail validation unless every configured topic is present.",
     )
+    parser.add_argument("--checkpoint-id")
     args = parser.parse_args()
+    if args.checkpoint_id and (args.skip_collect or args.fast or args.validate_only
+                               or not args.require_complete_config):
+        parser.error("Checkpointed refresh requires full collection and complete-config validation")
 
     processed_dir = Path(args.processed_dir)
     artifact = str(processed_dir / "atlas.json")
@@ -104,6 +108,8 @@ def main() -> None:
             "--cache-dir",
             args.cache_dir,
         ]
+        if args.checkpoint_id:
+            collect.extend(["--checkpoint-id", args.checkpoint_id])
         if args.topic:
             collect.extend(["--topic", args.topic])
         if args.max_works:
@@ -128,6 +134,8 @@ def main() -> None:
             collect.append("--skip-metadata")
         run(collect)
         collection_status_path = Path(args.cache_dir) / "refresh_status.json"
+        if args.checkpoint_id and not collection_status_path.exists():
+            raise SystemExit("Checkpointed collection did not report a status.")
         if collection_status_path.exists():
             collection_status = json.loads(collection_status_path.read_text())
             if not collection_status.get("complete"):

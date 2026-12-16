@@ -44,13 +44,11 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           mkdir -p /tmp/research-atlas-data
-          if git clone --depth 1 --branch gh-pages \
+          git clone --depth 1 --branch gh-pages \
             "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-            /tmp/research-atlas-pages; then
-            if [ -d /tmp/research-atlas-pages/data ]; then
-              cp -R /tmp/research-atlas-pages/data/. /tmp/research-atlas-data/
-            fi
-          fi
+            /tmp/research-atlas-pages
+          test -s /tmp/research-atlas-pages/data/atlas-index.json
+          cp -R /tmp/research-atlas-pages/data/. /tmp/research-atlas-data/
 
       - name: Build static site
         working-directory: frontend
@@ -75,10 +73,10 @@ jobs:
                   return datetime.min
               return datetime.fromisoformat(json.loads(index.read_text())["generatedAt"].replace("Z", "+00:00")).replace(tzinfo=None)
 
-          if generated_at(published) > generated_at(built):
+          if generated_at(published) >= generated_at(built):
               shutil.rmtree(built, ignore_errors=True)
               shutil.copytree(published, built)
-              print("Using the newer published data snapshot")
+              print("Preserving the current published data snapshot")
           else:
               print("Using the newer built data snapshot")
           PY
