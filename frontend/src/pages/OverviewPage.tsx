@@ -23,7 +23,7 @@ import { ResearchScopeControls } from '../components/ResearchScopeControls'
 import { FeaturedResearch } from '../components/FeaturedResearch'
 import { SnapshotNotice } from '../components/SnapshotNotice'
 import { ResearchLens } from '../components/ResearchLens'
-import { inScope, normalizeScope, readScope, scopePath, topicSlugs } from '../lib/researchScope'
+import { inScope, normalizeScope, readScope, scopePath, topicSlugs, pinnedSnapshot, snapshotExtras, shareSnapshotUrl } from '../lib/researchScope'
 import type { AtlasData } from '../data/types'
 import { navigate, replaceViewUrl } from '../lib/router'
 import { formatDate } from '../lib/format'
@@ -186,7 +186,8 @@ export function OverviewPage({
     if (focusedTheme !== null) params.set('focus', String(focusedTheme))
     if (view === 'list') params.set('view', 'list')
     if (!inspectorOpen) params.set('panel', 'closed')
-    if (manifest) params.set('snapshot', manifest.snapshot)
+    const pinned = pinnedSnapshot(location.search)
+    if (pinned) params.set('snapshot', pinned)
     if (camera) params.set('camera', JSON.stringify(camera))
     replaceViewUrl(params)
   }, [
@@ -258,7 +259,7 @@ export function OverviewPage({
             <Button
               variant="outline"
               onClick={() =>
-                navigate(scopePath('/trending', scope, { snapshot: manifest.snapshot }))
+                navigate(scopePath('/trending', scope, snapshotExtras(location.search)))
               }
             >
               <ChartNoAxesCombined size={15} /> View trends
@@ -295,7 +296,7 @@ export function OverviewPage({
                   setMessage('Reading lists stay in this browser. Export the list to share it.')
                   return
                 }
-                void navigator.clipboard.writeText(window.location.href).then(
+                void navigator.clipboard.writeText(shareSnapshotUrl(window.location.href, manifest.snapshot)).then(
                   () => setMessage('View link copied.'),
                   () => setMessage('Copy the current address to share this view.'),
                 )
@@ -594,7 +595,7 @@ export function OverviewPage({
                                   scopePath('/connections', scope, {
                                     kind: 'authors',
                                     entity: a.id,
-                                    snapshot: manifest.snapshot,
+                                    ...snapshotExtras(location.search),
                                   }),
                                 )
                               }
@@ -617,7 +618,7 @@ export function OverviewPage({
                                             scopePath('/connections', scope, {
                                               kind: 'institutions',
                                               entity: institution.id,
-                                              snapshot: manifest.snapshot,
+                                              ...snapshotExtras(location.search),
                                             }),
                                           )
                                         }
@@ -749,6 +750,13 @@ export function OverviewPage({
             )}
           </aside>
         </div>
+        {manifest.recentObservedWorks !== undefined && (
+          <p className="source-note">
+            Weekly sample: {manifest.recentObservedWorks.toLocaleString()} recently observed papers;
+            {' '}{(manifest.historicalRetainedWorks ?? 0).toLocaleString()} historical papers retain earlier observation dates.
+            The corpus is a bounded sample, not a census.
+          </p>
+        )}
         <footer className="explore-footer">
           <p role="status">
             {message ||

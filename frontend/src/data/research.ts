@@ -47,6 +47,10 @@ export interface ResearchLandscape {
 export interface ResearchManifest {
   snapshot: string
   processedAt: string
+  paperSampleObservedAt?: string
+  annualObservedAt?: string
+  recentObservedWorks?: number
+  historicalRetainedWorks?: number
   uniqueWorks: number
   base: string
   coverage: string

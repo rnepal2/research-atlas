@@ -8,7 +8,7 @@ import { Button, Pagination, SelectField } from '../components/ui'
 import { PageHeader } from '../components/PageHeader'
 import { completedPeriod, selectedTrend } from '../lib/researchTrends'
 import type { ResearchTrends } from '../lib/researchTrends'
-import { normalizeScope, readScope, scopePath, topicSlugs } from '../lib/researchScope'
+import { normalizeScope, readScope, scopePath, topicSlugs, pinnedSnapshot, snapshotExtras } from '../lib/researchScope'
 import { navigate, replaceViewUrl } from '../lib/router'
 import { downloadText } from '../lib/exportResearch'
 import { SnapshotNotice } from '../components/SnapshotNotice'
@@ -77,7 +77,8 @@ export function TrendingPage({ atlas }: { atlas: AtlasData }) {
     const params = new URLSearchParams({ field: scope.field, topic: scope.topic })
     if (scope.track) params.set('track', scope.track)
     if (second) params.set('compare', second.slug)
-    if (manifest) params.set('snapshot', manifest.snapshot)
+    const pinned = pinnedSnapshot(location.search)
+    if (pinned) params.set('snapshot', pinned)
     replaceViewUrl(params)
   }, [scope, second, manifest])
   const year = context?.throughYear
@@ -98,7 +99,7 @@ export function TrendingPage({ atlas }: { atlas: AtlasData }) {
           <Button
             variant="outline"
             onClick={() =>
-              navigate(scopePath('/', scope, manifest ? { snapshot: manifest.snapshot } : {}))
+              navigate(scopePath('/', scope, snapshotExtras(location.search)))
             }
           >
             Investigate the papers <ArrowRight size={15} />

@@ -10,7 +10,7 @@ import { navigate, replaceViewUrl } from '../lib/router'
 import { formatDate } from '../lib/format'
 import type { AtlasData } from '../data/types'
 import { ResearchScopeControls } from '../components/ResearchScopeControls'
-import { inScope, readScope, scopePath, topicSlugs } from '../lib/researchScope'
+import { inScope, readScope, scopePath, topicSlugs, pinnedSnapshot, snapshotExtras, shareSnapshotUrl } from '../lib/researchScope'
 import { scopeEntities } from '../lib/scopedEntities'
 import { SnapshotNotice } from '../components/SnapshotNotice'
 
@@ -108,7 +108,8 @@ export function PeoplePage({ atlas }: { atlas: AtlasData }) {
     if (scope.track) params.set('track', scope.track)
     if (connectionId) params.set('connection', connectionId)
     if (view === 'papers') params.set('view', 'papers')
-    if (manifest) params.set('snapshot', manifest.snapshot)
+    const pinned = pinnedSnapshot(location.search)
+    if (pinned) params.set('snapshot', pinned)
     replaceViewUrl(params)
   }, [active, kind, manifest, connectionId, view, scope])
   function follow(id: string) {
@@ -129,7 +130,7 @@ export function PeoplePage({ atlas }: { atlas: AtlasData }) {
             key={p.id}
             className="theme-paper"
             onClick={() =>
-              navigate(scopePath('/', scope, { paper: p.id, snapshot: manifest?.snapshot || '' }))
+              navigate(scopePath('/', scope, { paper: p.id, ...snapshotExtras(location.search) }))
             }
           >
             <span className="eyebrow">
@@ -163,7 +164,7 @@ export function PeoplePage({ atlas }: { atlas: AtlasData }) {
             aria-label="Share view"
             title="Share view"
             onClick={() =>
-              void navigator.clipboard.writeText(location.href).then(
+              void navigator.clipboard.writeText(manifest ? shareSnapshotUrl(location.href, manifest.snapshot) : location.href).then(
                 () => setMessage('Profile view copied.'),
                 () => setMessage('Copy the current address to share this view.'),
               )

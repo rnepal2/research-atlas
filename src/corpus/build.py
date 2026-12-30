@@ -36,6 +36,35 @@ def abstract_text(work):
     return ' '.join(words[position] for position in sorted(words))
 
 
+def paper_record(work, slugs, observed, config):
+    """Preserve source evidence independently of the derived map geometry."""
+    identifier = work['id'].rsplit('/', 1)[-1]
+    abstract = abstract_text(work)
+    title = work.get('title') or work.get('display_name')
+    return {'id': identifier, 'title': title, 'year': work.get('publication_year') or 0,
+            'citations': work.get('cited_by_count') or 0, 'type': work.get('type') or 'unknown',
+            'topics': sorted(slugs), 'shard': hashlib.sha256(identifier.encode()).hexdigest()[:1],
+            'methods': method_tags(title + ' ' + abstract), 'creditDivisor': credit_divisor(work),
+            'oa': bool((work.get('open_access') or {}).get('is_oa')), 'retracted': bool(work.get('is_retracted')),
+            'abstract': abstract, 'observedAt': observed,
+            'matchedQueries': sorted({query for topic in config if topic['slug'] in slugs
+                                     for query in topic.get('keyword_queries', []) if query_matches_work(work, query)}),
+            'authors': [{'id': (a.get('author') or {}).get('id'), 'name': (a.get('author') or {}).get('display_name'),
+                         'institutions': a.get('institutions', [])} for a in work.get('authorships', [])],
+            'source': (((work.get('primary_location') or {}).get('source')) or {}).get('display_name', 'Source not resolved'),
+            'url': work.get('doi') or work['id'],
+            'references': [r.rsplit('/', 1)[-1] for r in work.get('referenced_works', [])],
+            'referencesAvailable': 'referenced_works' in work,
+            'inclusion': 'Curated computer-science/AI methods topic, or an existing scientific topic with explicit AI methods in its title/abstract. All terms from a curated query and configured OpenAlex topic assignments are required. Type and date boundaries apply; relevant works can still be missed.'}
+
+
+def entity_input(paper):
+    """Only fields needed for attribution, losslessly projected from paper evidence."""
+    return {'id': paper['id'], 'cited_by_count': paper['citations'],
+            'authorships': [{'author': {'id': a['id'], 'display_name': a['name']},
+                             'institutions': a['institutions']} for a in paper['authors']]}
+
+
 def build(db_path, output, raw_dir=Path('data/raw')):
     started = time.perf_counter()
     config = edition_topics()
@@ -59,10 +88,26 @@ def build(db_path, output, raw_dir=Path('data/raw')):
         if slug in topic_lookup and edition_eligible(work, topic_lookup[slug]) and work_matches_topic(work, topic_lookup[slug]):
             works[work['id']] = work
             memberships[work['id']].add(slug)
-    ordered = sorted(works.values(), key=lambda w: w['id'])
+    records = [paper_record(work, memberships[work['id']], observed.get(work['id']), config)
+               for work in works.values()]
+    partitions = coverage_rows(store, partition_plan(config))
+    exhausted = sum(bool(p['complete']) for p in partitions)
+    coverage = {'partitions': partitions, 'complete': False,
+                'expectedPartitionCount': len(partitions), 'exhaustedPartitionCount': exhausted,
+                'startedPartitionCount': sum(p['observed'] is not None for p in partitions),
+                'queriesExhausted': exhausted == len(partitions),
+                'limitation': 'Focused sample plus partial cursor backfill; not a complete field census.'}
+    store.close()
+    publish_records(records, output, config, coverage, started=started)
+
+
+def publish_records(records, output, config, coverage, *, context=None, metadata=None, started=None):
+    """Build every derived artifact from one evidence set; switch only after validation."""
+    started = started if started is not None else time.perf_counter()
+    ordered = sorted(records, key=lambda p: p['id'])
     if len(ordered) < 5:
         raise ValueError('At least five eligible papers are needed to build a landscape.')
-    texts = [(w.get('title') or w.get('display_name') or '') + ' ' + abstract_text(w) for w in ordered]
+    texts = [p['title'] + ' ' + p.get('abstract', '') for p in ordered]
     stop_words = sorted(ENGLISH_STOP_WORDS | {'model', 'models', 'language', 'large', 'based', 'using', 'paper', 'arxiv'})
     vectorizer = TfidfVectorizer(stop_words=stop_words, token_pattern=r'(?u)\b[a-zA-Z][a-zA-Z-]{2,}\b', max_features=12000, min_df=2, max_df=.95, sublinear_tf=True)
     matrix = vectorizer.fit_transform(texts)
@@ -90,28 +135,14 @@ def build(db_path, output, raw_dir=Path('data/raw')):
                          'count': int(mask.sum()), 'x': float(coordinates[mask, 0].mean()), 'y': float(coordinates[mask, 1].mean())})
     points = []
     details = defaultdict(dict)
-    for i, work in enumerate(ordered):
-        identifier = work['id'].rsplit('/', 1)[-1]
-        shard = hashlib.sha256(identifier.encode()).hexdigest()[:1]
-        point = {'id': identifier, 'title': work.get('title') or work.get('display_name'),
-                 'year': work.get('publication_year') or 0, 'citations': work.get('cited_by_count') or 0,
-                 'type': work.get('type') or 'unknown', 'cluster': int(assignments[i]),
-                 'x': round(float(coordinates[i, 0]), 5), 'y': round(float(coordinates[i, 1]), 5),
-                 'topics': sorted(memberships[work['id']]), 'shard': shard,
-                 'methods': method_tags(texts[i]),
-                 'creditDivisor': credit_divisor(work),
-                 'oa': bool((work.get('open_access') or {}).get('is_oa')), 'retracted': bool(work.get('is_retracted'))}
+    point_keys = ('id', 'title', 'year', 'citations', 'type', 'topics', 'shard', 'methods',
+                  'creditDivisor', 'oa', 'retracted')
+    for i, paper in enumerate(ordered):
+        point = {**{key: paper[key] for key in point_keys},
+                 'cluster': int(assignments[i]), 'x': round(float(coordinates[i, 0]), 5),
+                 'y': round(float(coordinates[i, 1]), 5)}
         points.append(point)
-        details[shard][identifier] = {**point, 'abstract': abstract_text(work),
-            'observedAt': observed.get(work['id']),
-            'matchedQueries': sorted({query for topic in config if topic['slug'] in memberships[work['id']] for query in topic.get('keyword_queries', []) if query_matches_work(work, query)}),
-            'authors': [{'id': (a.get('author') or {}).get('id'), 'name': (a.get('author') or {}).get('display_name'),
-                         'institutions': a.get('institutions', [])} for a in work.get('authorships', [])],
-            'source': (((work.get('primary_location') or {}).get('source')) or {}).get('display_name', 'Source not resolved'),
-            'url': work.get('doi') or work['id'],
-            'references': [r.rsplit('/', 1)[-1] for r in work.get('referenced_works', [])],
-            'referencesAvailable': 'referenced_works' in work,
-            'inclusion': 'Curated computer-science/AI methods topic, or an existing scientific topic with explicit AI methods in its title/abstract. All terms from a curated query and configured OpenAlex topic assignments are required. Type and date boundaries apply; relevant works can still be missed.'}
+        details[paper['shard']][paper['id']] = {**paper, **point}
     payload = {'schemaVersion': 2, 'method': 'TF-IDF → 32D truncated SVD → seeded t-SNE (2D); k-means themes in latent space. Local proximity is text similarity, not citation, agreement, or a measure of global distance.',
                'points': points, 'clusters': clusters,
                'methods': [{'id': family['id'], 'label': family['label'], 'terms': family['terms']} for family in edition_policy()['method_families']],
@@ -124,10 +155,9 @@ def build(db_path, output, raw_dir=Path('data/raw')):
         files[name] = {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
     write('landscape.json', payload)
     from src.corpus.trends import TARGET, validate_trends
-    context = None
-    if TARGET.exists():
+    if context is None and TARGET.exists():
         context = json.loads(TARGET.read_text())
-    elif (output / 'research-manifest.json').exists():
+    elif context is None and (output / 'research-manifest.json').exists():
         previous = json.loads((output / 'research-manifest.json').read_text())
         if 'trends.json' in previous.get('files', {}):
             source = output / previous['base'] / 'trends.json'
@@ -137,7 +167,7 @@ def build(db_path, output, raw_dir=Path('data/raw')):
     if context is not None:
         validate_trends(context, config)
         write('trends.json', context)
-    for kind, rows in entity_evidence(ordered).items():
+    for kind, rows in entity_evidence([entity_input(p) for p in ordered]).items():
         write(f'{kind}.json', rows)
     insights = []
     for topic in payload['topics']:
@@ -151,15 +181,9 @@ def build(db_path, output, raw_dir=Path('data/raw')):
     write('insights.json', insights)
     for shard, values in details.items():
         write(f'papers-{shard}.json', values)
-    partitions = coverage_rows(store, partition_plan(config))
-    exhausted = sum(bool(p['complete']) for p in partitions)
-    write('coverage.json', {'partitions': partitions, 'complete': False,
-                           'expectedPartitionCount': len(partitions), 'exhaustedPartitionCount': exhausted,
-                           'startedPartitionCount': sum(p['observed'] is not None for p in partitions),
-                           'queriesExhausted': exhausted == len(partitions),
-                           'eligibleUniqueWorks': len(points), 'abstractsAvailable': sum(bool(abstract_text(w)) for w in ordered),
-                           'referencesAvailable': sum('referenced_works' in w for w in ordered),
-                           'limitation': 'Focused sample plus partial cursor backfill; not a complete field census.'})
+    write('coverage.json', {**coverage, 'eligibleUniqueWorks': len(points),
+                           'abstractsAvailable': sum(bool(p.get('abstract')) for p in ordered),
+                           'referencesAvailable': sum(p.get('referencesAvailable', False) for p in ordered)})
     digest = hashlib.sha256(encode(files)).hexdigest()[:16]
     directory = output / 'snapshots' / digest
     directory.mkdir(parents=True, exist_ok=True)
@@ -168,7 +192,8 @@ def build(db_path, output, raw_dir=Path('data/raw')):
     manifest = {'snapshot': digest, 'schemaVersion': 2, 'corpusVersion': edition_policy()['version'],
                 'processedAt': datetime.now(timezone.utc).isoformat(), 'uniqueWorks': len(points),
                 'files': files, 'base': f'snapshots/{digest}/', 'coverage': 'partial',
-                'buildSeconds': round(time.perf_counter() - started, 3), 'python': platform.python_version()}
+                'buildSeconds': round(time.perf_counter() - started, 3), 'python': platform.python_version(),
+                **(metadata or {})}
     (directory / 'manifest.json').write_bytes(encode(manifest))
     # A malformed candidate must never replace the last accepted snapshot.
     validate(output, manifest)
@@ -176,8 +201,8 @@ def build(db_path, output, raw_dir=Path('data/raw')):
     temporary = output / 'research-manifest.tmp'
     temporary.write_bytes(encode(manifest))
     temporary.replace(output / 'research-manifest.json')
-    store.close()
     print(json.dumps({k: v for k, v in manifest.items() if k != 'files'}, indent=2))
+    return manifest
 
 
 if __name__ == '__main__':

@@ -9,6 +9,8 @@ on:
       - src/scripts/collect_openalex_data.py
       - src/scripts/refresh_checkpoint.py
       - src/scripts/refresh_data.py
+      - src/corpus/**
+      - data/config/edition.yaml
   schedule:
     - cron: "17 07 * * *"
   workflow_dispatch:
@@ -38,16 +40,23 @@ jobs:
         id: batch
         env:
           MAX_WORKS: ${{ inputs.max_works || '1000' }}
-          INPUT_HASH: ${{ hashFiles('data/config/topics.yaml', 'src/scripts/*.py', 'src/analytics/*.py') }}
+          PROFILE_HASH: ${{ hashFiles('data/config/topics.yaml', 'src/scripts/*.py', 'src/analytics/*.py') }}
+          INPUT_HASH: ${{ hashFiles('data/config/topics.yaml', 'data/config/edition.yaml', 'src/scripts/*.py', 'src/analytics/*.py', 'src/corpus/*.py') }}
         run: |
           [[ "$MAX_WORKS" =~ ^[1-9][0-9]{0,3}$ ]]
           batch="$(date -u +%G-W%V-%Y)-${MAX_WORKS}-${INPUT_HASH}"
+          profile_batch="$(date -u +%G-W%V-%Y)-${MAX_WORKS}-${PROFILE_HASH}"
           echo "id=$batch" >> "$GITHUB_OUTPUT"
+          echo "profile_id=$profile_batch" >> "$GITHUB_OUTPUT"
           # Do not re-label a completed batch as fresh, even on manual dispatch.
           base="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}"
           published="$(curl -fsSL --max-time 15 "$base/data/refresh-batch.txt?run=$GITHUB_RUN_ID" || true)"
-          if [[ "$published" == "$batch" ]]; then
-            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          research_batch="$(curl -fsSL --max-time 15 "$base/research/research-manifest.json?run=$GITHUB_RUN_ID" | jq -r '.refreshBatch // ""' || true)"
+          if [[ "$published" == "$profile_batch" ]]; then
+            echo 'profile_skip=true' >> "$GITHUB_OUTPUT"
+            if [[ "$research_batch" == "$batch" ]]; then
+              echo 'skip=true' >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       - name: Restore completed topic data
@@ -76,7 +85,7 @@ jobs:
 
       - name: Install Python dependencies
         if: steps.batch.outputs.skip != 'true'
-        run: python -m pip install -r requirements.txt
+        run: python -m pip install -r requirements-research.txt
 
       - name: Install frontend dependencies
         if: steps.batch.outputs.skip != 'true'
@@ -90,7 +99,7 @@ jobs:
         run: test -n "$OPENALEX_API_KEY" || (echo "OPENALEX_API_KEY is not configured" && exit 1)
 
       - name: Refresh and validate data
-        if: steps.batch.outputs.skip != 'true'
+        if: steps.batch.outputs.skip != 'true' && steps.batch.outputs.profile_skip != 'true'
         id: refresh
         env:
           OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
@@ -99,11 +108,41 @@ jobs:
           ./src/refresh_data.sh
           --max-works "$MAX_WORKS"
           --raw-dir .atlas-refresh-checkpoint
-          --checkpoint-id "${{ steps.batch.outputs.id }}"
+          --checkpoint-id "${{ steps.batch.outputs.profile_id }}"
           --min-interval 0.5
           --max-attempts 2
           --max-retry-wait 15
           --require-complete-config
+
+      - name: Restore public research and preserve historical anchor
+        if: steps.batch.outputs.skip != 'true' && (steps.batch.outputs.profile_skip == 'true' || steps.refresh.outputs.outcome == 'fresh')
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          cp data/research/research-manifest.json /tmp/atlas-historical-anchor.json
+          ls data/research/snapshots > /tmp/atlas-pinned-snapshots.txt
+          git clone --depth 1 --branch gh-pages \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            /tmp/research-atlas-pages
+          python -m src.corpus.preserve_research /tmp/research-atlas-pages/research data/research
+          python -c 'import json; print(json.load(open("data/research/research-manifest.json"))["snapshot"])' > /tmp/atlas-previous-snapshot.txt
+
+      - name: Refresh main research corpus and annual trends
+        if: steps.batch.outputs.skip != 'true' && (steps.batch.outputs.profile_skip == 'true' || steps.refresh.outputs.outcome == 'fresh')
+        id: research
+        env:
+          OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
+          OMP_NUM_THREADS: "2"
+          OPENBLAS_NUM_THREADS: "2"
+          MKL_NUM_THREADS: "2"
+        run: |
+          python -m src.corpus.weekly \
+            --anchor-manifest /tmp/atlas-historical-anchor.json \
+            --checkpoint .atlas-refresh-checkpoint/edition \
+            --batch "${{ steps.batch.outputs.id }}"
+          python -m src.corpus.preserve_research /tmp/research-atlas-pages/research data/research \
+            --prune --previous "$(cat /tmp/atlas-previous-snapshot.txt)" \
+            --pinned $(cat /tmp/atlas-pinned-snapshots.txt)
 
       - name: Save completed topic data
         if: ${{ !cancelled() && steps.batch.outputs.skip != 'true' && steps.checkpoint.outputs.cache-hit != 'true' }}
@@ -119,23 +158,31 @@ jobs:
           exit 1
 
       - name: Build static site
-        if: steps.refresh.outputs.outcome == 'fresh'
+        if: (steps.batch.outputs.profile_skip == 'true' || steps.refresh.outputs.outcome == 'fresh') && steps.research.outcome == 'success'
         working-directory: frontend
         env:
           GITHUB_PAGES: "true"
         run: npm run build
 
+      - name: Keep already refreshed profiles
+        if: steps.batch.outputs.profile_skip == 'true' && steps.research.outcome == 'success'
+        run: |
+          test "$(cat /tmp/research-atlas-pages/data/refresh-batch.txt)" = "${{ steps.batch.outputs.profile_id }}"
+          test -s /tmp/research-atlas-pages/data/atlas-index.json
+          rm -rf frontend/dist/data
+          cp -R /tmp/research-atlas-pages/data frontend/dist/data
+
       - name: Validate publishable research snapshot
-        if: steps.refresh.outputs.outcome == 'fresh'
+        if: (steps.batch.outputs.profile_skip == 'true' || steps.refresh.outputs.outcome == 'fresh') && steps.research.outcome == 'success'
         run: python -m src.corpus.validate frontend/dist/research
 
       - name: Publish gh-pages branch
-        if: steps.refresh.outputs.outcome == 'fresh'
+        if: (steps.batch.outputs.profile_skip == 'true' || steps.refresh.outputs.outcome == 'fresh') && steps.research.outcome == 'success'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           touch frontend/dist/.nojekyll
-          printf '%s\n' '${{ steps.batch.outputs.id }}' > frontend/dist/data/refresh-batch.txt
+          printf '%s\n' '${{ steps.batch.outputs.profile_id }}' > frontend/dist/data/refresh-batch.txt
           cd frontend/dist
           git init --initial-branch=gh-pages
           git config user.name "github-actions[bot]"
@@ -143,3 +190,10 @@ jobs:
           git add -A
           git commit -m "Refresh OpenAlex data ${GITHUB_RUN_ID}"
           git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
+
+      - name: Verify live Pages release
+        if: (steps.batch.outputs.profile_skip == 'true' || steps.refresh.outputs.outcome == 'fresh') && steps.research.outcome == 'success'
+        run: |
+          python -m src.corpus.verify_publication \
+            --base "https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}" \
+            --dist frontend/dist

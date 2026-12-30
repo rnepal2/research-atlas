@@ -45,11 +45,17 @@ Deferred collection is a separate workflow outcome. It never processes or republ
   credited-authorship denominator. Scoped institution impact full-counts the same
   selected evidence. A historical missing denominator yields unavailable author
   impact, not zero or the unfiltered total.
-- Data Refresh is the selected snapshot build date. Per-record and per-query
-  observation timestamps remain separate; this label is not a claim that every
-  provider record was retrieved on that date.
+- Data Refresh is the latest source observation for the selected view in a
+  weekly snapshot (annual queries on Trends, recent-paper sample on research
+  views). Historical snapshots without those fields show the build date.
+  Per-record and per-query observation timestamps remain separate; this label
+  is not a claim that every provider record was retrieved on that date.
+  The historical sample is retained alongside up to 50 locally eligible papers
+  per topic from the first 100 newest matching source records. The weekly
+  refresh does not establish complete publication-window or historical coverage.
 - Annual batches replace accepted raw context only after every profile validates.
-  Same-day reuse requires exact unchanged query fingerprints. Builds reject
+  Production same-batch checkpoints require exact unchanged query fingerprints
+  and retain each observation date (even if collected on different days). Builds reject
   incompatible edition/query/year context instead of mixing scopes or inventing
   annual counts from sampled papers. Older immutable snapshots retain their own
   definitions rather than being reinterpreted using today's query plan.

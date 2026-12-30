@@ -49,6 +49,7 @@ jobs:
             /tmp/research-atlas-pages
           test -s /tmp/research-atlas-pages/data/atlas-index.json
           cp -R /tmp/research-atlas-pages/data/. /tmp/research-atlas-data/
+          python -m src.corpus.preserve_research /tmp/research-atlas-pages/research data/research
 
       - name: Build static site
         working-directory: frontend

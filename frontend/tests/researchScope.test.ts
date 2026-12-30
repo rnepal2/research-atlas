@@ -122,3 +122,13 @@ test('scoped author and institution impact is recomputed from paper evidence, re
     null,
   )
 })
+
+test('normal views follow latest release; explicit share links pin evidence', async () => {
+  const { pinnedSnapshot, snapshotExtras, shareSnapshotUrl } = await import('../src/lib/researchScope.ts')
+  assert.deepEqual(snapshotExtras('?topic=llm'), {})
+  assert.deepEqual(snapshotExtras('?snapshot=invalid'), {})
+  const snapshot = '5b9852ac6e1c43c2'
+  const shared = shareSnapshotUrl('https://rnepal2.github.io/research-atlas/?topic=llm', snapshot)
+  assert.equal(pinnedSnapshot(new URL(shared).search), snapshot)
+  assert.deepEqual(snapshotExtras(new URL(shared).search), { snapshot })
+})

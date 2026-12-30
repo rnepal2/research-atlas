@@ -126,3 +126,20 @@ export const featuredCollections = [
     ],
   },
 ]
+
+/** Default navigation follows the latest release. Only an explicit saved link pins it. */
+export function pinnedSnapshot(search: string): string | undefined {
+  const value = new URLSearchParams(search).get('snapshot')
+  return value && /^[a-f0-9]{16}$/.test(value) ? value : undefined
+}
+
+export function snapshotExtras(search: string): Record<string, string> {
+  const snapshot = pinnedSnapshot(search)
+  return snapshot ? { snapshot } : {}
+}
+
+export function shareSnapshotUrl(url: string, snapshot: string): string {
+  const shared = new URL(url)
+  shared.searchParams.set('snapshot', snapshot)
+  return shared.toString()
+}
