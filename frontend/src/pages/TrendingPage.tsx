@@ -152,7 +152,7 @@ export function TrendingPage({ atlas }: { atlas: AtlasData }) {
                       options={[
                         { value: 'none', label: 'No comparison' },
                         ...(context.scopes || [])
-                          .filter((r) => r.track === (scope.track || 'all') && r.id !== active.slug)
+                          .filter((r) => r.status !== 'unavailable' && r.track === (scope.track || 'all') && r.id !== active.slug)
                           .map((r) => ({
                             value: r.id,
                             label: selectedTrend(context, {
@@ -262,8 +262,9 @@ export function TrendingPage({ atlas }: { atlas: AtlasData }) {
             <div className="research-empty">
               <h2>Annual totals are unavailable for this scope.</h2>
               <p>
-                This saved snapshot does not include a deduplicated field total. Select a topic to
-                view its trend, or use the latest release. We do not add overlapping topic counts.
+                {context.scopes?.some((r) => r.field === scope.field && r.track === (scope.track || 'all') && r.status === 'unavailable')
+                  ? 'OpenAlex returned an aggregate inconsistent with its individual topic counts, even after a recheck. That aggregate is withheld; the refreshed topic trends below are still available.'
+                  : 'This snapshot does not include a deduplicated field total. Select a topic to view its trend, or use the latest release. We do not add overlapping topic counts.'}
               </p>
             </div>
           )}

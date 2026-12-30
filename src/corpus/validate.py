@@ -121,6 +121,10 @@ def validate(root, manifest=None):
             if trends.get('corpusVersion') != manifest.get('corpusVersion'):
                 raise ValueError('Annual context and paper snapshot editions differ')
             validate_trends(trends, landscape['topics'], current_policy=False)
+            if trends.get('schemaVersion') == 3 and 'refreshBatch' in manifest:
+                unavailable = [s['id'] for s in trends['scopes'] if s.get('status') == 'unavailable']
+                if manifest.get('unavailableAnnualScopes') != unavailable:
+                    raise ValueError('Manifest does not acknowledge withheld annual scopes')
         for topic in landscape['topics']:
             if topic['count'] != sum(topic['slug'] in p['topics'] for p in landscape['points']):
                 raise ValueError('Topic count does not reconcile')

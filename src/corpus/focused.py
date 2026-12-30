@@ -13,6 +13,7 @@ import yaml
 
 from src.corpus.partitions import partition_plan, query_for, work_filters
 from src.corpus.scope import edition_topics
+from src.corpus.annual_scopes import scope_query
 from src.scripts.collect_openalex_data import WORK_FIELDS
 
 CONFIG = Path('data/config/focused-corpus.yaml')
@@ -81,11 +82,15 @@ def annual_estimate(policy: dict, topics: list[dict], manifest_path: Path = MANI
     rows = []
     for topic in topics:
         row = indexed[topic['slug']]
-        if row['query']['search.title_and_abstract'] != query_for(topic):
-            raise ValueError(f'Stale annual query for {topic["slug"]}')
-        expected_filter = work_filters(topic, f'publication_year:{policy["start_year"]}-{end_year}')
-        if row['query']['filter'] != expected_filter:
-            raise ValueError(f'Stale annual filter for {topic["slug"]}')
+        if trends.get('schemaVersion') == 3:
+            if row['query'] != scope_query([topic], end_year):
+                raise ValueError(f'Stale annual query for {topic["slug"]}')
+        else:
+            if row['query']['search.title_and_abstract'] != query_for(topic):
+                raise ValueError(f'Stale annual query for {topic["slug"]}')
+            expected_filter = work_filters(topic, f'publication_year:{policy["start_year"]}-{end_year}')
+            if row['query']['filter'] != expected_filter:
+                raise ValueError(f'Stale annual filter for {topic["slug"]}')
         counts = {item['year']: item['works'] for item in row['years']}
         if any(year not in counts for year in years):
             raise ValueError(f'Missing annual counts for {topic["slug"]}')

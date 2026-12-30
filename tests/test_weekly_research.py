@@ -9,8 +9,10 @@ from unittest.mock import patch
 from src.corpus.build import paper_record, publish_records, encode
 from src.corpus.scope import edition_topics, edition_policy
 from src.corpus.weekly import (annual_context, cached_observation, merge_records, recent_page,
-                              sample_recent, refresh)
+                              sample_recent, refresh, annual_repair_due)
 from src.corpus.validate import validate
+from src.corpus.trends import validate_trends
+from src.corpus.annual_scopes import scope_query
 from src.corpus.preserve_research import restore, prune
 
 TOPIC = {'slug': 'test-ai', 'label': 'AI', 'editionLabel': 'AI', 'field': 'Computer Science',
@@ -64,6 +66,62 @@ class WeeklyTests(unittest.TestCase):
                 return {'results': [], 'meta': {'count': 2}}
         with self.assertRaises(ValueError):
             recent_page(Bad(), {})
+
+    def test_structured_queries_recheck_and_withhold_only_bad_union(self):
+        second = {**TOPIC, 'slug': 'second', 'keyword_queries': ['graph learning']}
+        topics = [TOPIC, second]
+        wide = scope_query(topics, YEAR)
+        class Inconsistent(Client):
+            wide_reads = 0
+            def __init__(self, corrected):
+                super().__init__()
+                self.corrected = corrected
+            def get(self, *args, **kwargs):
+                raise AssertionError('Annual queries must all use the same structured endpoint')
+            def query(self, query, check=False):
+                if check:
+                    return super().query(query, check=True)
+                if query == wide:
+                    self.wide_reads += 1
+                    count = 5 if self.wide_reads == 1 or not self.corrected else 3
+                else:
+                    count = 2
+                return {'meta': {'count': count}, 'group_by': [{'key': str(YEAR), 'count': count}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = Inconsistent(True)
+            good = annual_context(client, topics, root / 'recovered', YEAR)
+            self.assertEqual(client.wide_reads, 2)
+            self.assertTrue(all(s['status'] == 'verified' for s in good['scopes']))
+            self.assertTrue(all(s['years'][-1]['works'] == 3 for s in good['scopes']))
+            client = Inconsistent(False)
+            partial = annual_context(client, topics, root / 'withheld', YEAR)
+            self.assertEqual(client.wide_reads, 2)
+            self.assertEqual(partial['schemaVersion'], 3)
+            self.assertTrue(all(t['years'][-1]['works'] == 2 for t in partial['topics']))
+            for scope in partial['scopes']:
+                self.assertEqual(scope['status'], 'unavailable')
+                self.assertEqual(scope['years'], [])
+                self.assertEqual(scope['rejectedYears'][-1]['works'], 5)
+            validate_trends(partial, topics)
+            partial['scopes'][0]['violations'][0]['maximum'] = 99
+            with self.assertRaisesRegex(ValueError, 'discrepancy'):
+                validate_trends(partial, topics)
+
+    def test_inconsistent_scope_is_retried_next_day_without_weekly_batch_reset(self):
+        manifest = {'refreshBatch': 'this-week', 'unavailableAnnualScopes': ['all/all'],
+                    'annualAttemptDay': '2026-12-30'}
+        self.assertFalse(annual_repair_due(manifest, 'this-week', '2026-12-30'))
+        self.assertTrue(annual_repair_due(manifest, 'this-week', '2026-12-31'))
+        self.assertFalse(annual_repair_due(manifest, 'next-week', '2026-12-31'))
+        self.assertFalse(annual_repair_due({**manifest, 'unavailableAnnualScopes': []}, 'this-week', '2026-12-31'))
+
+    def test_short_bounded_page_does_not_claim_cursor_completeness(self):
+        class Short:
+            def get(self, *args, **kwargs):
+                return {'results': [work(1), work(1), {'id': None}], 'meta': {'count': 1000}}
+        self.assertEqual([w['id'] for w in recent_page(Short(), {})], [work(1)['id']])
 
     def test_complete_weekly_release_updates_all_evidence_and_resumes(self):
         with tempfile.TemporaryDirectory() as tmp, patch('src.corpus.weekly.edition_topics', return_value=[TOPIC]):

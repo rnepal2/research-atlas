@@ -25,6 +25,7 @@ export interface ResearchTrends {
     observedAt: string
     query: Record<string, unknown>
     years: AnnualCount[]
+    status?: 'verified' | 'unavailable'
   }[]
 }
 
@@ -37,7 +38,7 @@ export function selectedTrend(
   const union = context.scopes?.find(
     (row) => row.field === scope.field && row.track === (scope.track || 'all'),
   )
-  if (!union) return undefined
+  if (!union || union.status === 'unavailable') return undefined
   const roles = new Set(
     context.topics.filter((row) => union.topicSlugs.includes(row.slug)).map((row) => row.role),
   )

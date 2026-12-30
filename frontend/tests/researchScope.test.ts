@@ -132,3 +132,12 @@ test('normal views follow latest release; explicit share links pin evidence', as
   assert.equal(pinnedSnapshot(new URL(shared).search), snapshot)
   assert.deepEqual(snapshotExtras(new URL(shared).search), { snapshot })
 })
+
+test('an explicitly withheld aggregate never becomes a displayable or replacement trend', () => {
+  const context = {
+    topics: [{ slug: 'llm', label: 'LLM', field: 'Computer Science', role: 'methods', years: [{year: 2026, works: 2}] }],
+    scopes: [{ id: 'all/all', field: 'all', track: 'all', topicSlugs: ['llm'], status: 'unavailable', years: [] }],
+  } as unknown as ResearchTrends
+  assert.equal(selectedTrend(context, {field: 'all', topic: 'all'}), undefined)
+  assert.equal(selectedTrend(context, {field: 'all', topic: 'llm'})?.years[0].works, 2)
+})

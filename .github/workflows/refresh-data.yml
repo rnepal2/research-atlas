@@ -51,10 +51,13 @@ jobs:
           # Do not re-label a completed batch as fresh, even on manual dispatch.
           base="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}"
           published="$(curl -fsSL --max-time 15 "$base/data/refresh-batch.txt?run=$GITHUB_RUN_ID" || true)"
-          research_batch="$(curl -fsSL --max-time 15 "$base/research/research-manifest.json?run=$GITHUB_RUN_ID" | jq -r '.refreshBatch // ""' || true)"
+          research_manifest="$(curl -fsSL --max-time 15 "$base/research/research-manifest.json?run=$GITHUB_RUN_ID" || true)"
+          research_batch="$(jq -r '.refreshBatch // ""' <<< "$research_manifest" || true)"
+          unavailable="$(jq -r '(.unavailableAnnualScopes // []) | length' <<< "$research_manifest" || true)"
+          annual_attempt="$(jq -r '.annualAttemptDay // ""' <<< "$research_manifest" || true)"
           if [[ "$published" == "$profile_batch" ]]; then
             echo 'profile_skip=true' >> "$GITHUB_OUTPUT"
-            if [[ "$research_batch" == "$batch" ]]; then
+            if [[ "$research_batch" == "$batch" ]] && { [[ "$unavailable" == "0" ]] || [[ "$annual_attempt" == "$(date -u +%F)" ]]; }; then
               echo 'skip=true' >> "$GITHUB_OUTPUT"
             fi
           fi

@@ -22,10 +22,22 @@ def annual_query(topic, year=None):
             'group_by': 'publication_year', 'per_page': 200}
 
 
+def union_violations(years, slugs, indexed):
+    """A source-side union must contain every constituent, never exceed their sum."""
+    failures = []
+    for i, row in enumerate(years):
+        values = [indexed[slug]['years'][i]['works'] for slug in slugs]
+        minimum, maximum = max(values), sum(values)
+        if not minimum <= row['works'] <= maximum:
+            failures.append({'year': row['year'], 'reported': row['works'],
+                             'minimum': minimum, 'maximum': maximum})
+    return failures
+
+
 def validate_trends(payload, topics=None, current_policy=True):
     topics = topics if topics is not None else edition_topics()
     year = payload.get('throughYear')
-    if payload.get('schemaVersion') not in {1, 2} or not payload.get('corpusVersion') or (current_policy and payload['corpusVersion'] != edition_policy()['version']):
+    if payload.get('schemaVersion') not in {1, 2, 3} or not payload.get('corpusVersion') or (current_policy and payload['corpusVersion'] != edition_policy()['version']):
         raise ValueError('Annual context edition version mismatch')
     if not isinstance(year, int) or not 2017 <= year <= datetime.now(timezone.utc).year or (current_policy and year != datetime.now(timezone.utc).year):
         raise ValueError('Annual context year is stale; refresh before building')
@@ -36,13 +48,17 @@ def validate_trends(payload, topics=None, current_policy=True):
     for topic in topics:
         row = indexed[topic['slug']]
         years = row.get('years', [])
-        if (current_policy and row.get('query') != annual_query(topic, year)) or not row.get('observedAt') or not row.get('query'):
+        if current_policy:
+            query = scope_query([topic], year) if payload['schemaVersion'] == 3 else annual_query(topic, year)
+            if row.get('query') != query:
+                raise ValueError('Annual context query does not match the edition')
+        if not row.get('observedAt') or not row.get('query'):
             raise ValueError('Annual context query does not match the edition')
         if [r.get('year') for r in years] != list(range(year - 9, year + 1)):
             raise ValueError('Missing annual context years')
         if any(type(r.get('works')) is not int or r['works'] < 0 for r in years):
             raise ValueError('Invalid annual context count')
-    if payload['schemaVersion'] == 2:
+    if payload['schemaVersion'] in {2, 3}:
         scopes = payload.get('scopes', [])
         expected = {s['id']: s for s in scope_definitions(topics)}
         indexed_scopes = {s['id']: s for s in scopes}
@@ -54,13 +70,21 @@ def validate_trends(payload, topics=None, current_policy=True):
             members = [t for t in topics if t['slug'] in scope['topicSlugs']]
             if current_policy and scope['query'] != scope_query(members, year):
                 raise ValueError('Annual scope query mismatch')
-            if [r.get('year') for r in scope.get('years', [])] != list(range(year - 9, year + 1)) or any(type(r.get('works')) is not int or r['works'] < 0 for r in scope['years']):
+            status = scope.get('status', 'verified')
+            if status not in {'verified', 'unavailable'}:
+                raise ValueError('Unknown annual scope status')
+            unavailable = payload['schemaVersion'] == 3 and status == 'unavailable'
+            if unavailable and scope.get('years') != []:
+                raise ValueError('Unreconciled scope must not contain displayable counts')
+            years = scope.get('rejectedYears', []) if unavailable else scope.get('years', [])
+            if [r.get('year') for r in years] != list(range(year - 9, year + 1)) or any(type(r.get('works')) is not int or r['works'] < 0 for r in years):
                 raise ValueError('Invalid annual scope years')
-            # Each union contains every constituent and cannot exceed their sum.
-            for i, row in enumerate(scope['years']):
-                values = [indexed[slug]['years'][i]['works'] for slug in scope['topicSlugs']]
-                if not max(values) <= row['works'] <= sum(values):
-                    raise ValueError('Annual scope union does not reconcile with its topics')
+            violations = union_violations(years, scope['topicSlugs'], indexed)
+            if unavailable:
+                if not violations or scope.get('violations') != violations:
+                    raise ValueError('Unavailable annual scope does not reconcile with recorded source discrepancy')
+            elif violations:
+                raise ValueError(f'Annual scope union does not reconcile with its topics: {key}: {violations}')
 
 
 def refresh_trends(client, topics, store, budget, target=TARGET, reuse_today=False, include_scopes=False):

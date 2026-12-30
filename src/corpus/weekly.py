@@ -20,7 +20,7 @@ from src.corpus.annual_scopes import AnnualQueryClient, annual_counts, scope_def
 from src.corpus.build import encode, paper_record, publish_records
 from src.corpus.relevance import edition_eligible
 from src.corpus.scope import edition_policy, edition_topics
-from src.corpus.trends import annual_query, validate_trends
+from src.corpus.trends import annual_query, union_violations, validate_trends
 from src.corpus.validate import validate
 from src.scripts.collect_openalex_data import WORK_FIELDS
 
@@ -54,43 +54,60 @@ def cached_observation(checkpoint, kind, query, collect):
     return value, observed
 
 
+def checked_aggregate(client, query, year):
+    check = client.query(query, check=True)
+    cost = check.get('check', {}).get('cost', {}).get('usd')
+    if (not check.get('validation', {}).get('valid') or check.get('check', {}).get('valid') is not True
+            or type(cost) not in {int, float} or not 0 <= cost <= .001):
+        raise ValueError('Annual aggregate query failed validation or exceeds its budget')
+    return annual_counts(client.query(query), year)
+
+
 def annual_context(client, config, checkpoint, year):
     rows, scopes = [], []
+    # Use one query language and identical predicate construction for both
+    # constituents and unions. REST search and OQO search need not return
+    # identical populations; mixing them can invalidate set-union bounds.
+    def observe(query, kind='aggregate'):
+        return cached_observation(checkpoint, kind, query,
+                                  lambda: checked_aggregate(client, query, year))
+
     for topic in config:
-        query = annual_query(topic, year)
-        counts, observed = cached_observation(
-            checkpoint, 'annual', query,
-            lambda: annual_counts(client.get('works', query, use_cache=False), year))
+        query = scope_query([topic], year)
+        counts, observed = observe(query)
         rows.append({'slug': topic['slug'], 'label': topic['editionLabel'], 'field': topic['field'],
                      'role': topic['editionRole'], 'query': query, 'observedAt': observed, 'years': counts})
         print(f'Edition annual context: {topic["slug"]}', flush=True)
+
     for definition in scope_definitions(config):
         members = [t for t in config if t['slug'] in definition['topicSlugs']]
         query = scope_query(members, year)
-
-        def collect_union():
-            check = client.query(query, check=True)
-            cost = check.get('check', {}).get('cost', {}).get('usd')
-            if (not check.get('validation', {}).get('valid') or check.get('check', {}).get('valid') is not True
-                    or type(cost) not in {int, float} or not 0 <= cost <= .001):
-                raise ValueError('Annual union query failed validation or exceeds its budget')
-            return annual_counts(client.query(query), year)
-
-        counts, observed = cached_observation(checkpoint, 'union', query, collect_union)
-        scopes.append({**definition, 'query': query, 'observedAt': observed, 'years': counts})
+        counts, observed = observe(query)
+        scopes.append({**definition, 'query': query, 'observedAt': observed, 'years': counts,
+                       'status': 'verified'})
         print(f'Edition annual union: {definition["id"]}', flush=True)
-    payload = {'schemaVersion': 2, 'corpusVersion': edition_policy()['version'], 'throughYear': year,
+
+    indexed = {row['slug']: row for row in rows}
+    # The source may change while queries run. Re-query only inconsistent
+    # unions once (identical queries share a checkpoint) and recheck bounds.
+    # An individual query is never replaced by a union or a fabricated count.
+    for scope in scopes:
+        failures = union_violations(scope['years'], scope['topicSlugs'], indexed)
+        if failures:
+            print(f'Annual union discrepancy {scope["id"]}: {failures}; rechecking', flush=True)
+            scope['years'], scope['observedAt'] = observe(scope['query'], 'recheck')
+            failures = union_violations(scope['years'], scope['topicSlugs'], indexed)
+            if failures:
+                print(f'Withholding inconsistent aggregate {scope["id"]}: {failures}', flush=True)
+                scope['status'] = 'unavailable'
+                scope['rejectedYears'] = scope['years']
+                scope['violations'] = failures
+                scope['years'] = []
+
+    payload = {'schemaVersion': 3, 'corpusVersion': edition_policy()['version'], 'throughYear': year,
                'generatedAt': max(r['observedAt'] for r in rows + scopes), 'topics': rows, 'scopes': scopes,
-               'definition': 'OpenAlex title-and-abstract query matches, constrained by declared topics, types and years; application queries additionally require AI/ML terminology. Unions are independently queried and not sums of overlapping topics. Query volume is not verified adoption or a census.'}
-    try:
-        validate_trends(payload, config)
-    except ValueError:
-        # Index changes during multi-day collection can invalidate union bounds.
-        # Start the annual portion again rather than endlessly replay bad counts.
-        for pattern in ('annual-*.json', 'union-*.json'):
-            for path in checkpoint.glob(pattern):
-                path.unlink()
-        raise
+               'definition': 'OpenAlex OQO title-and-abstract query matches, constrained by declared topics, types and years; application queries additionally require AI/ML terminology. Unions are independently queried and not sums of overlapping topics. An inconsistent union is withheld after a bounded recheck; its source observation and violated bounds are retained for audit. Query volume is not verified adoption or a census.'}
+    validate_trends(payload, config)
     return payload
 
 
@@ -105,12 +122,21 @@ def recent_page(client, query):
     result = client.get('works', query, use_cache=False)
     rows, count = result.get('results'), result.get('meta', {}).get('count')
     if (not isinstance(rows, list) or type(count) is not int or count < 0
-            or len(rows) != min(count, SOURCE_PAGE)
-            or any(not isinstance(r, dict) or not re.fullmatch(r'https://openalex.org/W\d+', str(r.get('id', '')))
-                   or not (r.get('title') or r.get('display_name')) for r in rows)
-            or len({r['id'] for r in rows}) != len(rows)):
+            or len(rows) > SOURCE_PAGE or (not rows and count > 0) or (rows and count == 0)
+            or any(not isinstance(r, dict) for r in rows)):
         raise ValueError('Invalid or incomplete recent OpenAlex page')
-    return rows
+    # This is a bounded sample, not an exhausted cursor. Source rows can lack
+    # titles/IDs or duplicate an alias; exclude them without inventing evidence.
+    unique = {}
+    for row in rows:
+        if (re.fullmatch(r'https://openalex.org/W\d+', str(row.get('id', '')))
+                and (row.get('title') or row.get('display_name'))
+                and type(row.get('publication_year')) is int):
+            unique[row['id']] = row
+    if len(unique) != len(rows):
+        print(f'Excluded {len(rows) - len(unique)} missing/duplicate recent records', flush=True)
+    return list(unique.values())
+
 
 
 def sample_recent(client, config, checkpoint, year):
@@ -158,6 +184,11 @@ def merge_records(anchor, previous, observations, memberships, config):
     return records
 
 
+def annual_repair_due(current, batch, today):
+    return (current.get('refreshBatch') == batch and bool(current.get('unavailableAnnualScopes'))
+            and current.get('annualAttemptDay') != today)
+
+
 def refresh(root, checkpoint, batch, anchor_manifest, client):
     config, year = edition_topics(), datetime.now(timezone.utc).year
     current = json.loads((root / 'research-manifest.json').read_text())
@@ -165,14 +196,20 @@ def refresh(root, checkpoint, batch, anchor_manifest, client):
     version = edition_policy()['version']
     if current['corpusVersion'] != version or anchor['corpusVersion'] != version:
         raise ValueError('Historical anchor and current edition differ; reconcile before changing scope')
-    if current.get('refreshBatch') == batch:
+    today = datetime.now(timezone.utc).date().isoformat()
+    repair = annual_repair_due(current, batch, today)
+    if current.get('refreshBatch') == batch and not repair:
         validate(root, current)
         return current
     # A new data release must be based on actual source records, not a new
     # timestamp applied to the old manifest.
     previous = load_papers(root, current)
     historical = previous if anchor['snapshot'] == current['snapshot'] else load_papers(root, anchor)
-    context = annual_context(client, config, checkpoint, year)
+    # A partially withheld release does not block the current weekly sample.
+    # Retry source aggregates on the following daily wake; anchor the repair
+    # checkpoint to the prior attempt so interruptions resume rather than reset.
+    annual_checkpoint = checkpoint / ('repair-after-' + (current.get('annualAttemptDay') or current['processedAt'][:10])) if repair else checkpoint
+    context = annual_context(client, config, annual_checkpoint, year)
     observations, memberships, counts = sample_recent(client, config, checkpoint, year)
     records = merge_records(historical, previous, observations, memberships, config)
     fresh = set(observations) & set(records)
@@ -190,7 +227,9 @@ def refresh(root, checkpoint, batch, anchor_manifest, client):
     return publish_records(list(records.values()), root, config, coverage, context=context,
                            metadata={'refreshBatch': batch, 'historicalAnchor': anchor['snapshot'],
                                      'paperSampleObservedAt': sample_time, 'annualObservedAt': context['generatedAt'],
-                                     'recentObservedWorks': len(fresh), 'historicalRetainedWorks': len(records) - len(fresh)})
+                                     'recentObservedWorks': len(fresh), 'historicalRetainedWorks': len(records) - len(fresh),
+                                     'annualAttemptDay': today,
+                                     'unavailableAnnualScopes': [s['id'] for s in context['scopes'] if s.get('status') == 'unavailable']})
 
 
 def main():
